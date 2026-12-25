@@ -23,7 +23,7 @@ const PORT = process.env.PORT || 3001;
 const CONFIG = {
   gmail:    { user: process.env.GMAIL_USER || "", pass: process.env.GMAIL_PASS || "" },
   alertTo:  process.env.ALERT_TO   || "",
-  watchlist: (process.env.WATCHLIST || "MRVL,INTC,HOOD,AAOI,DPCX,GMM,ASTS").split(",").map(s => s.trim()),
+  watchlist: (process.env.WATCHLIST || "MRVL,INTC,HOOD,AAOI,SPCX,GMM,ASTS").split(",").map(s => s.trim()),
   pollIntervalMs: 60 * 1000, // בדיקה כל דקה
   scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || "180000", 10), // סריקת פריצות כל 3 דקות
   telegram: { token: process.env.TELEGRAM_BOT_TOKEN || "", chatId: process.env.TELEGRAM_CHAT_ID || "" },
