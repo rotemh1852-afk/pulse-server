@@ -2,7 +2,7 @@
 // תפקיד מינימלי: לאפשר התקנה כ-PWA. לא עושה caching אגרסיבי כי האפליקציה
 // תלויה בנתונים חיים מהשרת (חדשות, גרפים, התראות) שצריכים להיות תמיד טריים.
 
-const CACHE_NAME = "pulse-shell-v2";
+const CACHE_NAME = "pulse-shell-v3";
 const SHELL_FILES = [
   "./pulse-app.html",
   "./manifest.json",
