@@ -1,5 +1,7 @@
 /**
- * PULSE Stock Server v3
+ * PULSE Stock Server v3.1
+ * - סריקה אוטומטית של פריצות כל 3 דקות בשעות מסחר ארה"ב + התראת טלגרם/מייל
+ * - שמירת מצב לקובץ JSON, טוקן אבטחה אופציונלי לכתיבה (PULSE_TOKEN)
  * - חדשות: Finviz + Yahoo Finance
  * - נתוני מחיר: Yahoo Finance API (1m, 5m, 1d intervals)
  * - התראות: אימייל על חדשות חזקות + MA Stack alignment
@@ -13,6 +15,8 @@ const https = require("https");
 const net   = require("net");
 const tls   = require("tls");
 const url   = require("url");
+const fs    = require("fs");
+const path  = require("path");
 
 const PORT = process.env.PORT || 3001;
 
@@ -21,6 +25,13 @@ const CONFIG = {
   alertTo:  process.env.ALERT_TO   || "",
   watchlist: (process.env.WATCHLIST || "NVDA,AAPL,TSLA").split(",").map(s => s.trim()),
   pollIntervalMs: 60 * 1000, // בדיקה כל דקה
+  scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || "180000", 10), // סריקת פריצות כל 3 דקות
+  telegram: { token: process.env.TELEGRAM_BOT_TOKEN || "", chatId: process.env.TELEGRAM_CHAT_ID || "" },
+  pulseToken: process.env.PULSE_TOKEN || "",
+  corsOrigin: process.env.CORS_ORIGIN || "",
+  stateFile: process.env.PULSE_STATE_FILE || path.join(__dirname, "pulse-state.json"),
+  seenCandidates: { date: "", tickers: [] }, // מועמדות שכבר דווחו היום (ET)
+  lastScan: null, // { at, count, newTickers }
   strongBull: /\b(surge|soar|skyrocket|smash|beat|record high|all[- ]time high|rally|upgrade|outperform|strong buy|blowout)\b/i,
   strongBear: /\b(crash|plunge|collapse|plummet|tank|miss|loss|layoff|recall|downgrade|investigation|lawsuit|bankrupt|halt|warning)\b/i,
   // MA stack alert configs per ticker: { periods:[5,9,20], lastFired: null }
@@ -32,6 +43,72 @@ const CONFIG = {
                //   day5: {date, close, pct} | null,
                //   status: "open" | "tracking" | "complete" }
 };
+
+// ─── STATE PERSISTENCE ────────────────────────────────────────────────────────
+// שומר יומן, הגדרות ומועמדות שנראו לקובץ JSON כדי ש-restart לא ימחק הכול.
+// סיסמת Gmail לא נשמרת לדיסק — להגדיר ב-env (GMAIL_PASS) ב-Render.
+let saveTimer = null;
+function saveState() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      const data = {
+        journal: CONFIG.journal,
+        watchlist: CONFIG.watchlist,
+        alertTo: CONFIG.alertTo,
+        maConfigs: CONFIG.maConfigs,
+        seenCandidates: CONFIG.seenCandidates,
+        lastScan: CONFIG.lastScan,
+        sentNewsAlerts: Object.fromEntries([...sentNewsAlerts].map(([k, v]) => [k, [...v].slice(-200)])),
+        maStackState: Object.fromEntries(maStackState),
+      };
+      const tmp = CONFIG.stateFile + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+      fs.renameSync(tmp, CONFIG.stateFile);
+    } catch (e) { console.error("[STATE] save failed:", e.message); }
+  }, 300);
+}
+function loadState() {
+  try {
+    if (!fs.existsSync(CONFIG.stateFile)) return;
+    const data = JSON.parse(fs.readFileSync(CONFIG.stateFile, "utf8"));
+    if (Array.isArray(data.journal)) CONFIG.journal = data.journal;
+    if (Array.isArray(data.watchlist) && data.watchlist.length) CONFIG.watchlist = data.watchlist;
+    if (data.alertTo && !CONFIG.alertTo) CONFIG.alertTo = data.alertTo;
+    if (data.maConfigs) CONFIG.maConfigs = data.maConfigs;
+    if (data.seenCandidates) CONFIG.seenCandidates = data.seenCandidates;
+    if (data.lastScan) CONFIG.lastScan = data.lastScan;
+    if (data.sentNewsAlerts) for (const [k, v] of Object.entries(data.sentNewsAlerts)) sentNewsAlerts.set(k, new Set(v));
+    if (data.maStackState) for (const [k, v] of Object.entries(data.maStackState)) maStackState.set(k, v);
+    console.log(`[STATE] loaded ${CONFIG.journal.length} journal entries from ${CONFIG.stateFile}`);
+  } catch (e) { console.error("[STATE] load failed:", e.message); }
+}
+
+// ─── TELEGRAM ─────────────────────────────────────────────────────────────────
+function httpsPostJson(targetUrl, payload) {
+  return new Promise((resolve, reject) => {
+    const parsed = url.parse(targetUrl);
+    const body = JSON.stringify(payload);
+    const req = https.request({
+      hostname: parsed.hostname, path: parsed.path, method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+    }, (res) => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.setTimeout(12000, () => { req.destroy(); reject(new Error("Timeout")); });
+    req.end(body);
+  });
+}
+async function sendTelegram(text) {
+  if (!CONFIG.telegram.token || !CONFIG.telegram.chatId) throw new Error("Telegram not configured");
+  const res = await httpsPostJson(
+    `https://api.telegram.org/bot${CONFIG.telegram.token}/sendMessage`,
+    { chat_id: CONFIG.telegram.chatId, text, disable_web_page_preview: true });
+  if (res.status !== 200) throw new Error(`Telegram ${res.status}: ${res.body.slice(0, 200)}`);
+}
 
 // ─── HTTPS HELPER ─────────────────────────────────────────────────────────────
 function httpsGet(targetUrl, headers = {}) {
@@ -489,6 +566,19 @@ function buildMAEmail(ticker, periods, values, direction) {
      <table style="width:100%;border-collapse:collapse;background:#111;border-radius:10px;">${rows}</table>`);
 }
 
+function buildBreakoutEmail(candidates) {
+  const rows = candidates.map(c => `<tr><td style="padding:12px 16px;border-bottom:1px solid #1a1a1a;">
+    <div style="font-size:15px;font-weight:800;color:#eee;font-family:monospace;">${c.ticker}
+      <span style="font-size:12px;color:#888;font-weight:400;">${c.company || ""}</span></div>
+    <div style="font-size:12px;color:#aaa;margin-top:4px;">
+      $${c.price != null ? Number(c.price).toFixed(2) : "?"} · שינוי ${c.change != null ? c.change + "%" : "?"}
+      · נפח x${c.volRatio != null ? c.volRatio.toFixed(1) : "?"} מהממוצע
+      · מרחק מהשיא ${c.distFromHighPct != null ? c.distFromHighPct + "%" : "?"}</div>
+  </td></tr>`).join("");
+  return emailWrap("BREAKOUT", "מועמדות פריצה חדשות",
+    `<table style="width:100%;border-collapse:collapse;background:#111;border-radius:10px;">${rows}</table>`);
+}
+
 function emailWrap(ticker, label, content) {
   return `<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
 <body style="background:#080808;margin:0;padding:20px;font-family:Inter,Arial,sans-serif;">
@@ -562,13 +652,143 @@ async function pollAndAlert() {
     }
     await new Promise(r => setTimeout(r, 800));
   }
+  saveState();
+}
+
+// ─── BREAKOUT SCREENER (משותף ל-endpoint ולסריקה האוטומטית) ─────────────────
+async function runBreakoutScreener({ float = "u50", minPrice = 1, closeNearHighPct = 15 } = {}) {
+  const floatFilter = `sh_float_${float}`;
+  const [volumeRes, gainersRes] = await Promise.allSettled([
+    scrapeFinvizScreener("ta_unusualvolume", floatFilter, 60),
+    scrapeFinvizScreener("ta_topgainers",    floatFilter, 60),
+  ]);
+  const volumeList  = volumeRes.status  === "fulfilled" ? volumeRes.value  : [];
+  const gainersList = gainersRes.status === "fulfilled" ? gainersRes.value : [];
+  const gainersSet = new Set(gainersList.map(r => r.ticker));
+  let candidates = volumeList.filter(r => gainersSet.has(r.ticker));
+  candidates = candidates.map(c => {
+    const g = gainersList.find(x => x.ticker === c.ticker);
+    return { ...c, change: g?.change ?? c.change, price: c.price ?? g?.price };
+  }).filter(c => c.price == null || c.price >= minPrice);
+
+  if (candidates.length === 0) {
+    return { count: 0, candidates: [], scanned: { unusualVolume: volumeList.length, topGainers: gainersList.length, overlap: 0 },
+             note: "No overlap between Unusual Volume and Top Gainers right now" };
+  }
+  const enriched = await Promise.allSettled(candidates.map(async (c) => {
+    const data = await fetchPriceData(c.ticker, "1d", "3mo");
+    const candles = data.candles;
+    if (!candles.length) throw new Error("no candle data");
+    const today = candles[candles.length - 1];
+    const range = today.h - today.l;
+    const distFromHighPct = range > 0 ? ((today.h - today.c) / range) * 100 : 0;
+    const priorVolumes = candles.slice(-21, -1).map(x => x.v).filter(v => v != null);
+    const avgVol = priorVolumes.length ? priorVolumes.reduce((a,b)=>a+b,0) / priorVolumes.length : null;
+    return {
+      ticker: c.ticker, company: c.company, price: today.c, change: c.change,
+      volume: today.v, avgVolume: avgVol, volRatio: avgVol ? today.v / avgVol : null,
+      dayHigh: today.h, dayLow: today.l,
+      distFromHighPct: Math.round(distFromHighPct * 10) / 10,
+      closeNearHigh: distFromHighPct <= closeNearHighPct,
+    };
+  }));
+  const results = enriched.filter(r => r.status === "fulfilled").map(r => r.value)
+    .sort((a, b) => (b.volRatio || 0) - (a.volRatio || 0));
+  return { count: results.length,
+           scanned: { unusualVolume: volumeList.length, topGainers: gainersList.length, overlap: candidates.length },
+           candidates: results };
+}
+
+// ─── AUTO SCAN ────────────────────────────────────────────────────────────────
+function etNow() {
+  // שעה ותאריך בניו-יורק, כולל שעון קיץ/חורף
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", weekday: "short",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(new Date());
+  const get = t => parts.find(x => x.type === t)?.value;
+  return {
+    weekday: get("weekday"),
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    minutes: parseInt(get("hour"), 10) % 24 * 60 + parseInt(get("minute"), 10),
+  };
+}
+function isUsMarketHours() {
+  const { weekday, minutes } = etNow();
+  if (weekday === "Sat" || weekday === "Sun") return false;
+  return minutes >= 4 * 60 && minutes < 20 * 60; // פרה-מרקט 04:00 עד אחרי-מסחר 20:00 ET
+}
+
+let scanInProgress = false;
+async function autoScanBreakouts(force = false) {
+  if (scanInProgress) return { skipped: "scan already running" };
+  if (!force && !isUsMarketHours()) return { skipped: "outside US market hours" };
+  scanInProgress = true;
+  try {
+    const { candidates } = await runBreakoutScreener({});
+    const today = etNow().date;
+    if (CONFIG.seenCandidates.date !== today) CONFIG.seenCandidates = { date: today, tickers: [] };
+    const seen = new Set(CONFIG.seenCandidates.tickers);
+    const fresh = candidates.filter(c => !seen.has(c.ticker));
+    fresh.forEach(c => { seen.add(c.ticker); addToJournal(c); });
+    CONFIG.seenCandidates.tickers = [...seen];
+    CONFIG.lastScan = { at: new Date().toISOString(), count: candidates.length, newTickers: fresh.map(c => c.ticker) };
+    saveState();
+    if (fresh.length) {
+      console.log(`[SCAN] ${fresh.length} new breakout candidates: ${fresh.map(c => c.ticker).join(", ")}`);
+      await alertBreakouts(fresh);
+    }
+    return { count: candidates.length, newTickers: fresh.map(c => c.ticker) };
+  } finally { scanInProgress = false; }
+}
+
+async function alertBreakouts(fresh) {
+  const lines = fresh.map(c =>
+    `${c.ticker} $${c.price != null ? Number(c.price).toFixed(2) : "?"} (${c.change != null ? c.change + "%" : "?"})` +
+    ` נפח x${c.volRatio != null ? c.volRatio.toFixed(1) : "?"} · מרחק מהשיא ${c.distFromHighPct != null ? c.distFromHighPct + "%" : "?"}${c.company ? " · " + c.company : ""}`);
+  // טלגרם קודם אם מוגדר, אחרת מייל במנגנון הקיים
+  if (CONFIG.telegram.token && CONFIG.telegram.chatId) {
+    try {
+      await sendTelegram(`🚀 PULSE פריצות חדשות (${fresh.length}):\n` + lines.join("\n"));
+      console.log("[SCAN] Telegram alert sent");
+      return;
+    } catch (e) { console.error("[SCAN] Telegram failed, falling back to email:", e.message); }
+  }
+  if (CONFIG.alertTo && CONFIG.gmail.user && CONFIG.gmail.pass) {
+    try {
+      await sendGmail(CONFIG.alertTo, `🚀 PULSE — ${fresh.length} מועמדות פריצה חדשות: ${fresh.map(c => c.ticker).join(", ")}`,
+        buildBreakoutEmail(fresh));
+      console.log("[SCAN] Email alert sent");
+    } catch (e) { console.error("[SCAN] Email failed:", e.message); }
+  } else {
+    console.log("[SCAN] No alert channel configured (Telegram / Gmail) — candidates saved to journal only");
+  }
 }
 
 // ─── HTTP SERVER ──────────────────────────────────────────────────────────────
-function cors(res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+function cors(req, res) {
+  // CORS_ORIGIN ב-env מגביל ל-origin אחד; בלי הגדרה נשאר פתוח לתאימות עם ה-PWA הקיים
+  const origin = req.headers.origin;
+  if (CONFIG.corsOrigin) {
+    if (origin === CONFIG.corsOrigin) res.setHeader("Access-Control-Allow-Origin", origin);
+  } else {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Pulse-Token");
+}
+
+// כתיבה מוגנת בטוקן אם PULSE_TOKEN מוגדר. בלי טוקן ב-env — התנהגות קודמת (פתוח),
+// כדי לא לשבור את הממשק הקיים לפני שמגדירים אותו ב-Render.
+function requireToken(req, res) {
+  if (!CONFIG.pulseToken) return true;
+  const given = req.headers["x-pulse-token"] ||
+    (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  if (given === CONFIG.pulseToken) return true;
+  res.writeHead(401);
+  res.end(JSON.stringify({ error: "Unauthorized — missing or wrong X-Pulse-Token" }));
+  return false;
 }
 
 function readBody(req) {
@@ -580,7 +800,7 @@ function readBody(req) {
 }
 
 http.createServer(async (req, res) => {
-  cors(res);
+  cors(req, res);
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
   const p = url.parse(req.url, true);
   res.setHeader("Content-Type", "application/json");
@@ -668,78 +888,41 @@ http.createServer(async (req, res) => {
   }
 
   // GET /screener/breakout?float=u50&minPrice=1&minVolRatio=2&closeNearHighPct=10
-  // מאתר מניות: Unusual Volume ∩ Top Gainers ∩ Float קטן, ואז בודק close-near-high על הנר היומי
   if (p.pathname === "/screener/breakout" && req.method === "GET") {
-    const floatFilter   = `sh_float_${p.query.float || "u50"}`;     // u50 = under 50M
-    const minPrice       = parseFloat(p.query.minPrice || "1");
-    const closeNearHighPct = parseFloat(p.query.closeNearHighPct || "15"); // % מהטווח היומי
-
     try {
-      const [volumeRes, gainersRes] = await Promise.allSettled([
-        scrapeFinvizScreener("ta_unusualvolume", floatFilter, 60),
-        scrapeFinvizScreener("ta_topgainers",    floatFilter, 60),
-      ]);
-
-      const volumeList   = volumeRes.status   === "fulfilled" ? volumeRes.value   : [];
-      const gainersList  = gainersRes.status  === "fulfilled" ? gainersRes.value  : [];
-
-      const gainersSet = new Set(gainersList.map(r => r.ticker));
-      // Intersection — appears in BOTH unusual volume AND top gainers
-      let candidates = volumeList.filter(r => gainersSet.has(r.ticker));
-
-      // Merge in gainer data (change% sometimes more accurate there) + price filter
-      candidates = candidates.map(c => {
-        const g = gainersList.find(x => x.ticker === c.ticker);
-        return { ...c, change: g?.change ?? c.change, price: c.price ?? g?.price };
-      }).filter(c => c.price == null || c.price >= minPrice);
-
-      if (candidates.length === 0) {
-        res.writeHead(200);
-        res.end(JSON.stringify({ count: 0, candidates: [], note: "No overlap between Unusual Volume and Top Gainers right now" }));
-        return;
-      }
-
-      // For each candidate, pull today's daily candle to check close-near-high + volume ratio
-      const enriched = await Promise.allSettled(candidates.map(async (c) => {
-        const data = await fetchPriceData(c.ticker, "1d", "3mo");
-        const candles = data.candles;
-        if (!candles.length) throw new Error("no candle data");
-        const today = candles[candles.length - 1];
-        const range = today.h - today.l;
-        const distFromHighPct = range > 0 ? ((today.h - today.c) / range) * 100 : 0;
-        const closeNearHigh = distFromHighPct <= closeNearHighPct;
-
-        // Volume ratio vs 20-day average (excluding today)
-        const priorVolumes = candles.slice(-21, -1).map(x => x.v).filter(v => v != null);
-        const avgVol = priorVolumes.length ? priorVolumes.reduce((a,b)=>a+b,0) / priorVolumes.length : null;
-        const volRatio = avgVol ? today.v / avgVol : null;
-
-        return {
-          ticker: c.ticker,
-          company: c.company,
-          price: today.c,
-          change: c.change,
-          volume: today.v,
-          avgVolume: avgVol,
-          volRatio,
-          dayHigh: today.h,
-          dayLow: today.l,
-          distFromHighPct: Math.round(distFromHighPct * 10) / 10,
-          closeNearHigh,
-        };
-      }));
-
-      const results = enriched
-        .filter(r => r.status === "fulfilled")
-        .map(r => r.value)
-        .sort((a, b) => (b.volRatio || 0) - (a.volRatio || 0));
-
+      const result = await runBreakoutScreener({
+        float: p.query.float || "u50",
+        minPrice: parseFloat(p.query.minPrice || "1"),
+        closeNearHighPct: parseFloat(p.query.closeNearHighPct || "15"),
+      });
       res.writeHead(200);
-      res.end(JSON.stringify({
-        count: results.length,
-        scanned: { unusualVolume: volumeList.length, topGainers: gainersList.length, overlap: candidates.length },
-        candidates: results,
-      }));
+      res.end(JSON.stringify(result));
+    } catch (e) { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); }
+    return;
+  }
+
+  // GET /screener/status — מצב הסריקה האוטומטית
+  if (p.pathname === "/screener/status" && req.method === "GET") {
+    res.writeHead(200);
+    res.end(JSON.stringify({
+      autoScan: true,
+      scanIntervalMinutes: CONFIG.scanIntervalMs / 60000,
+      marketOpenNow: isUsMarketHours(),
+      lastScan: CONFIG.lastScan,
+      seenToday: CONFIG.seenCandidates,
+      telegramConfigured: !!(CONFIG.telegram.token && CONFIG.telegram.chatId),
+      emailConfigured: !!(CONFIG.gmail.user && CONFIG.gmail.pass && CONFIG.alertTo),
+    }));
+    return;
+  }
+
+  // POST /screener/scan-now — סריקה מיידית ידנית (דורש טוקן אם הוגדר)
+  if (p.pathname === "/screener/scan-now" && req.method === "POST") {
+    if (!requireToken(req, res)) return;
+    try {
+      const result = await autoScanBreakouts(true);
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true, ...result }));
     } catch (e) { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); }
     return;
   }
@@ -753,9 +936,11 @@ http.createServer(async (req, res) => {
 
   // POST /journal/add — { ticker, company, price, change, volRatio, distFromHighPct }
   if (p.pathname === "/journal/add" && req.method === "POST") {
+    if (!requireToken(req, res)) return;
     const body = await readBody(req);
     if (!body.ticker) { res.writeHead(400); res.end(JSON.stringify({ error: "ticker required" })); return; }
     const entry = addToJournal(body);
+    saveState();
     res.writeHead(200);
     res.end(JSON.stringify({ ok: true, entry, duplicate: entry === null }));
     return;
@@ -763,8 +948,10 @@ http.createServer(async (req, res) => {
 
   // POST /journal/refresh — מעדכן ידנית את כל המועמדות הפתוחות (גם רץ אוטומטית כל פולינג)
   if (p.pathname === "/journal/refresh" && req.method === "POST") {
+    if (!requireToken(req, res)) return;
     try {
       await refreshJournal();
+      saveState();
       res.writeHead(200);
       res.end(JSON.stringify({ ok: true, entries: CONFIG.journal, stats: journalStats() }));
     } catch (e) { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); }
@@ -773,8 +960,10 @@ http.createServer(async (req, res) => {
 
   // POST /journal/remove — { id }
   if (p.pathname === "/journal/remove" && req.method === "POST") {
+    if (!requireToken(req, res)) return;
     const body = await readBody(req);
     CONFIG.journal = CONFIG.journal.filter(j => j.id !== body.id);
+    saveState();
     res.writeHead(200);
     res.end(JSON.stringify({ ok: true }));
     return;
@@ -817,18 +1006,23 @@ http.createServer(async (req, res) => {
       watchlist: CONFIG.watchlist,
       maConfigs: CONFIG.maConfigs,
       pollIntervalMinutes: CONFIG.pollIntervalMs / 60000,
+      telegramConfigured: !!(CONFIG.telegram.token && CONFIG.telegram.chatId),
+      tokenRequired: !!CONFIG.pulseToken,
+      autoScan: { intervalMinutes: CONFIG.scanIntervalMs / 60000, marketOpenNow: isUsMarketHours(), lastScan: CONFIG.lastScan },
     }));
     return;
   }
 
   // POST /alerts/config
   if (p.pathname === "/alerts/config" && req.method === "POST") {
+    if (!requireToken(req, res)) return;
     const body = await readBody(req);
     if (body.gmail_user) CONFIG.gmail.user = body.gmail_user;
     if (body.gmail_pass) CONFIG.gmail.pass = body.gmail_pass;
     if (body.alert_to)   CONFIG.alertTo    = body.alert_to;
     if (Array.isArray(body.watchlist)) CONFIG.watchlist = body.watchlist.map(s => s.toUpperCase().trim());
     if (body.maConfigs) Object.assign(CONFIG.maConfigs, body.maConfigs);
+    saveState();
     res.writeHead(200);
     res.end(JSON.stringify({ ok: true }));
     return;
@@ -836,6 +1030,7 @@ http.createServer(async (req, res) => {
 
   // POST /alerts/test
   if (p.pathname === "/alerts/test" && req.method === "POST") {
+    if (!requireToken(req, res)) return;
     const body = await readBody(req);
     const to = body.to || CONFIG.alertTo;
     if (!to || !CONFIG.gmail.user || !CONFIG.gmail.pass) {
@@ -854,6 +1049,7 @@ http.createServer(async (req, res) => {
   res.writeHead(404); res.end(JSON.stringify({ error: "Not found" }));
 
 }).listen(PORT, async () => {
+  loadState();
   console.log(`\n✅  PULSE Server running on port ${PORT}`);
   console.log(`    (local: http://localhost:${PORT} | cloud: your Render URL)`);
   console.log(`    /news?ticker=NVDA`);
@@ -871,5 +1067,11 @@ http.createServer(async (req, res) => {
   }
   // יומן המעקב מתעדכן כל 30 דקות, ללא תלות בהגדרות אימייל
   const JOURNAL_REFRESH_MS = 30 * 60 * 1000;
-  setInterval(()=>{ refreshJournal().catch(e=>console.error("[JOURNAL]", e.message)); }, JOURNAL_REFRESH_MS);
+  setInterval(()=>{ refreshJournal().then(saveState).catch(e=>console.error("[JOURNAL]", e.message)); }, JOURNAL_REFRESH_MS);
+  // סריקת פריצות אוטומטית כל 3 דקות בשעות מסחר ארה"ב (04:00–20:00 ET)
+  console.log(`🔎  Auto breakout scan every ${CONFIG.scanIntervalMs / 60000} min during US hours | ` +
+    `Telegram: ${CONFIG.telegram.token && CONFIG.telegram.chatId ? "ON" : "off"} | ` +
+    `Write token: ${CONFIG.pulseToken ? "required" : "NOT set (writes open)"}`);
+  autoScanBreakouts().catch(e => console.error("[SCAN]", e.message));
+  setInterval(() => { autoScanBreakouts().catch(e => console.error("[SCAN]", e.message)); }, CONFIG.scanIntervalMs);
 });

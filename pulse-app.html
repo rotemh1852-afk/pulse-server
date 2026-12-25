@@ -57,6 +57,9 @@
 
 // כתובת שרת PULSE בענן (Render)
 const PROXY = "https://pulse-server-el69.onrender.com";
+// טוקן כתיבה אופציונלי: אם הוגדר PULSE_TOKEN בשרת, שמור אותו פעם אחת בדפדפן:
+// localStorage.setItem("pulse_token", "...") — נשלח אוטומטית בכל POST.
+const pulseHeaders = () => { try { const t = localStorage.getItem("pulse_token"); return t ? {"X-Pulse-Token": t} : {}; } catch { return {}; } };
 const POPULAR = ["AAPL","NVDA","TSLA","MSFT","AMZN","META","GOOGL","SPY"];
 const NAMES = {AAPL:"Apple",NVDA:"NVIDIA",TSLA:"Tesla",MSFT:"Microsoft",AMZN:"Amazon",META:"Meta",GOOGL:"Alphabet",SPY:"S&P 500"};
 
@@ -344,7 +347,7 @@ function MASettingsPanel({ ticker, currentPeriods, onSave, onClose }) {
     setSaving(true);
     try {
       await fetch(`${PROXY}/alerts/config`, {
-        method:"POST", headers:{"Content-Type":"application/json"},
+        method:"POST", headers:{"Content-Type":"application/json", ...pulseHeaders()},
         body: JSON.stringify({ maConfigs: { [ticker]: { periods } } })
       });
       onSave(periods);
@@ -391,7 +394,7 @@ function AlertsPanel({ ticker, maPeriods, onClose }) {
   async function save() {
     setSaving(true); setStatus(null);
     try {
-      const r = await fetch(`${PROXY}/alerts/config`,{method:"POST",headers:{"Content-Type":"application/json"},
+      const r = await fetch(`${PROXY}/alerts/config`,{method:"POST",headers:{"Content-Type":"application/json", ...pulseHeaders()},
         body:JSON.stringify({...cfg, watchlist:wl, maConfigs:{ [ticker]:{ periods:maPeriods } }})});
       const d = await r.json();
       setStatus(d.ok ? {type:"ok",msg:"נשמר ✓"} : {type:"err",msg:d.error});
@@ -402,7 +405,7 @@ function AlertsPanel({ ticker, maPeriods, onClose }) {
   async function sendTest() {
     setTesting(true); setStatus(null);
     try {
-      const r = await fetch(`${PROXY}/alerts/test`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({to:cfg.alert_to})});
+      const r = await fetch(`${PROXY}/alerts/test`,{method:"POST",headers:{"Content-Type":"application/json", ...pulseHeaders()},body:JSON.stringify({to:cfg.alert_to})});
       const d = await r.json();
       setStatus(d.ok ? {type:"ok",msg:`נשלח ל-${d.sent_to} ✓`} : {type:"err",msg:d.error});
     } catch { setStatus({type:"err",msg:"שגיאת חיבור"}); }
@@ -703,7 +706,7 @@ function JournalPanel({ onClose }) {
   async function refresh() {
     setRefreshing(true);
     try {
-      const r = await fetch(`${PROXY}/journal/refresh`, { method:"POST" });
+      const r = await fetch(`${PROXY}/journal/refresh`, { method:"POST", headers:{...pulseHeaders()} });
       const d = await r.json();
       setEntries(d.entries || []); setStats(d.stats || null);
     } catch(e) { /* silent */ }
@@ -712,7 +715,7 @@ function JournalPanel({ onClose }) {
 
   async function removeEntry(id) {
     setEntries(entries.filter(e=>e.id!==id));
-    try { await fetch(`${PROXY}/journal/remove`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id}) }); } catch(e) {}
+    try { await fetch(`${PROXY}/journal/remove`, { method:"POST", headers:{"Content-Type":"application/json", ...pulseHeaders()}, body:JSON.stringify({id}) }); } catch(e) {}
   }
 
   React.useEffect(()=>{ load(); },[]);
@@ -891,7 +894,7 @@ function App() {
   async function persistWatchlist(list) {
     try {
       await fetch(`${PROXY}/alerts/config`, {
-        method:"POST", headers:{"Content-Type":"application/json"},
+        method:"POST", headers:{"Content-Type":"application/json", ...pulseHeaders()},
         body: JSON.stringify({ watchlist: list })
       });
     } catch(e) { /* server may be offline — keep local state regardless */ }
@@ -913,7 +916,7 @@ function App() {
   async function addToJournal(candidate) {
     try {
       await fetch(`${PROXY}/journal/add`, {
-        method:"POST", headers:{"Content-Type":"application/json"},
+        method:"POST", headers:{"Content-Type":"application/json", ...pulseHeaders()},
         body: JSON.stringify({
           ticker: candidate.ticker,
           company: candidate.company,
