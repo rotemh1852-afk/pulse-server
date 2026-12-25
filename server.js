@@ -23,7 +23,7 @@ const PORT = process.env.PORT || 3001;
 const CONFIG = {
   gmail:    { user: process.env.GMAIL_USER || "", pass: process.env.GMAIL_PASS || "" },
   alertTo:  process.env.ALERT_TO   || "",
-  watchlist: (process.env.WATCHLIST || "NVDA,AAPL,TSLA").split(",").map(s => s.trim()),
+  watchlist: (process.env.WATCHLIST || "MRVL,INTC,HOOD,AAOI,DPCX,GMM,ASTS").split(",").map(s => s.trim()),
   pollIntervalMs: 60 * 1000, // בדיקה כל דקה
   scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || "180000", 10), // סריקת פריצות כל 3 דקות
   telegram: { token: process.env.TELEGRAM_BOT_TOKEN || "", chatId: process.env.TELEGRAM_CHAT_ID || "" },
@@ -612,7 +612,9 @@ function getNewStrongNews(ticker, items) {
 
 // ─── POLLING ──────────────────────────────────────────────────────────────────
 async function pollAndAlert() {
-  if (!CONFIG.alertTo || !CONFIG.gmail.user || !CONFIG.gmail.pass) return;
+  const hasTelegram = !!(CONFIG.telegram.token && CONFIG.telegram.chatId);
+  const hasEmail = !!(CONFIG.alertTo && CONFIG.gmail.user && CONFIG.gmail.pass);
+  if (!hasTelegram && !hasEmail) return;
 
   for (const ticker of CONFIG.watchlist) {
     try {
@@ -621,8 +623,13 @@ async function pollAndAlert() {
       const all = [...(fv.status === "fulfilled" ? fv.value : []), ...(yf.status === "fulfilled" ? yf.value : [])];
       const newsAlerts = getNewStrongNews(ticker, all);
       if (newsAlerts.length > 0) {
-        const subj = `🚨 PULSE — ${ticker}: ${newsAlerts.length} חדשות חזקות`;
-        await sendGmail(CONFIG.alertTo, subj, buildNewsEmail(ticker, newsAlerts));
+        if (hasTelegram) {
+          const lines = newsAlerts.map(n => `${classify(n.headline) === "bullish" ? "🟢" : "🔴"} ${n.headline}${n.url ? "\n" + n.url : ""}`);
+          await sendTelegram(`🚨 PULSE — ${ticker} חדשות:\n` + lines.join("\n\n"));
+        } else if (hasEmail) {
+          const subj = `🚨 PULSE — ${ticker}: ${newsAlerts.length} חדשות חזקות`;
+          await sendGmail(CONFIG.alertTo, subj, buildNewsEmail(ticker, newsAlerts));
+        }
         console.log(`[ALERT] News sent for ${ticker}`);
       }
 
@@ -1058,12 +1065,12 @@ http.createServer(async (req, res) => {
   console.log(`    /journal  (GET) /journal/add /journal/refresh (POST)`);
   console.log(`    /chart?ticker=NVDA&interval=1m&range=1d&ma=5,9,20`);
   console.log(`    /alerts/config  /alerts/test\n`);
-  if (CONFIG.gmail.user && CONFIG.alertTo) {
-    console.log(`📧  Alerts → ${CONFIG.alertTo} | Watchlist: ${CONFIG.watchlist.join(", ")}`);
+  if ((CONFIG.telegram.token && CONFIG.telegram.chatId) || (CONFIG.gmail.user && CONFIG.alertTo)) {
+    console.log(`🔔 News alerts every ${CONFIG.pollIntervalMs / 1000}s | Watchlist: ${CONFIG.watchlist.join(", ")}`);
     await pollAndAlert();
     setInterval(pollAndAlert, CONFIG.pollIntervalMs);
   } else {
-    console.log(`⚠️  Email alerts OFF — set GMAIL_USER / GMAIL_PASS / ALERT_TO`);
+    console.log(`⚠️  News alerts OFF — set Telegram or Gmail env vars`);
   }
   // יומן המעקב מתעדכן כל 30 דקות, ללא תלות בהגדרות אימייל
   const JOURNAL_REFRESH_MS = 30 * 60 * 1000;
