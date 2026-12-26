@@ -28,6 +28,7 @@ const CONFIG = {
   scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || "180000", 10), // סריקת פריצות כל 3 דקות
   telegram: { token: process.env.TELEGRAM_BOT_TOKEN || "", chatId: process.env.TELEGRAM_CHAT_ID || "" },
   pulseToken: process.env.PULSE_TOKEN || "",
+  finnhubKey: process.env.FINNHUB_API_KEY || "",
   corsOrigin: process.env.CORS_ORIGIN || "",
   stateFile: process.env.PULSE_STATE_FILE || path.join(__dirname, "pulse-state.json"),
   seenCandidates: { date: "", tickers: [] }, // מועמדות שכבר דווחו היום (ET)
@@ -43,6 +44,8 @@ const CONFIG = {
                //   day5: {date, close, pct} | null,
                //   status: "open" | "tracking" | "complete" }
 };
+
+const sentEarningsAlerts = new Set(); // "TICKER|YYYY-MM-DD" שכבר נשלחה עליהם התראת דוח
 
 // ─── STATE PERSISTENCE ────────────────────────────────────────────────────────
 // שומר יומן, הגדרות ומועמדות שנראו לקובץ JSON כדי ש-restart לא ימחק הכול.
@@ -61,6 +64,7 @@ function saveState() {
         lastScan: CONFIG.lastScan,
         sentNewsAlerts: Object.fromEntries([...sentNewsAlerts].map(([k, v]) => [k, [...v].slice(-200)])),
         maStackState: Object.fromEntries(maStackState),
+        sentEarningsAlerts: [...sentEarningsAlerts].slice(-100),
       };
       const tmp = CONFIG.stateFile + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
@@ -80,6 +84,7 @@ function loadState() {
     if (data.lastScan) CONFIG.lastScan = data.lastScan;
     if (data.sentNewsAlerts) for (const [k, v] of Object.entries(data.sentNewsAlerts)) sentNewsAlerts.set(k, new Set(v));
     if (data.maStackState) for (const [k, v] of Object.entries(data.maStackState)) maStackState.set(k, v);
+    if (Array.isArray(data.sentEarningsAlerts)) for (const k of data.sentEarningsAlerts) sentEarningsAlerts.add(k);
     console.log(`[STATE] loaded ${CONFIG.journal.length} journal entries from ${CONFIG.stateFile}`);
   } catch (e) { console.error("[STATE] load failed:", e.message); }
 }
@@ -134,6 +139,69 @@ function httpsGet(targetUrl, headers = {}) {
     req.setTimeout(12000, () => { req.destroy(); reject(new Error("Timeout")); });
     req.end();
   });
+}
+
+
+// ─── EARNINGS ALERTS — התראת טלגרם יום לפני דוח של מניה ברשימת המעקב ─────────
+// מקורות (לפי סדר): Finnhub אם יש FINNHUB_API_KEY, אחרת Nasdaq calendar API,
+// ובגיבוי עמוד הציטוט של Finviz. בדיקה בהפעלה וכל 6 שעות; התראה אחת לכל
+// מניה+תאריך (dedup נשמר ב-state).
+function etDateStr(offsetDays = 0) {
+  const d = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+async function earningsFromFinnhub(from, to) {
+  const res = await httpsGet(`https://finnhub.io/api/v1/calendar/earnings?from=${from}&to=${to}&token=${CONFIG.finnhubKey}`, { Accept: "application/json" });
+  if (res.status !== 200) throw new Error(`Finnhub ${res.status}`);
+  const rows = JSON.parse(res.body)?.earningsCalendar || [];
+  return rows.map(r => ({ ticker: r.symbol, date: r.date, when: r.hour === "bmo" ? "before" : r.hour === "amc" ? "after" : "" }));
+}
+async function earningsFromNasdaq(date) {
+  const res = await httpsGet(`https://api.nasdaq.com/api/calendar/earnings?date=${date}`, { Accept: "application/json" });
+  if (res.status !== 200) throw new Error(`Nasdaq ${res.status}`);
+  const rows = JSON.parse(res.body)?.data?.rows || [];
+  return rows.map(r => ({ ticker: r.symbol, date, when: /pre/i.test(r.time || "") ? "before" : /after/i.test(r.time || "") ? "after" : "" }));
+}
+async function earningsFromFinviz(ticker) {
+  const res = await httpsGet(`https://finviz.com/quote.ashx?t=${encodeURIComponent(ticker)}`);
+  if (res.status !== 200) throw new Error(`Finviz ${res.status}`);
+  const m = res.body.match(/Earnings<\/td>\s*<td[^>]*>\s*(?:<b>)?\s*([A-Z][a-z]{2})\s+(\d{1,2})(?:\s+(AMC|BMO))?/);
+  if (!m) return null;
+  const months = { Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11 };
+  const now = new Date(etDateStr(0) + "T12:00:00Z");
+  let year = now.getUTCFullYear();
+  let d = new Date(Date.UTC(year, months[m[1]], parseInt(m[2], 10)));
+  if (d < new Date(now.getTime() - 86400000)) d = new Date(Date.UTC(year + 1, months[m[1]], parseInt(m[2], 10)));
+  return { ticker, date: d.toISOString().slice(0, 10), when: m[3] === "BMO" ? "before" : m[3] === "AMC" ? "after" : "" };
+}
+async function checkEarningsAlerts() {
+  if (!CONFIG.telegram.token || !CONFIG.telegram.chatId) return;
+  const today = etDateStr(0), tomorrow = etDateStr(1);
+  const watch = new Set(CONFIG.watchlist.map(t => t.toUpperCase()));
+  let found = [];
+  try {
+    if (CONFIG.finnhubKey) found = await earningsFromFinnhub(today, tomorrow);
+    else found = [...await earningsFromNasdaq(today), ...await earningsFromNasdaq(tomorrow)];
+  } catch (e) { console.error("[EARNINGS] primary source failed:", e.message); }
+  found = found.filter(r => watch.has((r.ticker || "").toUpperCase()));
+  if (!found.length) { // גיבוי Finviz לכל מניה ברשימה
+    const results = await Promise.allSettled([...watch].map(t => earningsFromFinviz(t)));
+    for (const r of results) if (r.status === "fulfilled" && r.value && (r.value.date === today || r.value.date === tomorrow)) found.push(r.value);
+  }
+  for (const r of found) {
+    const ticker = r.ticker.toUpperCase();
+    const key = `${ticker}|${r.date}`;
+    if (sentEarningsAlerts.has(key)) continue;
+    const whenHe = r.when === "before" ? "לפני פתיחת המסחר 🌅" : r.when === "after" ? "אחרי סגירת המסחר 🌙" : "שעה לא ידועה";
+    const dayHe = r.date === tomorrow ? "מחר" : "היום";
+    const dateHe = new Intl.DateTimeFormat("he-IL", { timeZone: "America/New_York", weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(new Date(r.date + "T12:00:00Z"));
+    try {
+      await sendTelegram(`📅 דוח כספי ${dayHe}: ${ticker}\n${dateHe}, ${whenHe}\nשים לב לפוזיציה לפני הדוח.`);
+      sentEarningsAlerts.add(key);
+      saveState();
+      console.log(`[EARNINGS] alert sent ${key}`);
+    } catch (e) { console.error("[EARNINGS] telegram failed:", e.message); }
+  }
 }
 
 // ─── PRICE DATA — Yahoo Finance Chart API ─────────────────────────────────────
@@ -1080,5 +1148,8 @@ http.createServer(async (req, res) => {
     `Telegram: ${CONFIG.telegram.token && CONFIG.telegram.chatId ? "ON" : "off"} | ` +
     `Write token: ${CONFIG.pulseToken ? "required" : "NOT set (writes open)"}`);
   autoScanBreakouts().catch(e => console.error("[SCAN]", e.message));
+  // התראות דוחות: בדיקה בהפעלה (אחרי 20 שניות) וכל 6 שעות
+  setTimeout(() => checkEarningsAlerts().catch(e => console.error("[EARNINGS]", e.message)), 20000);
+  setInterval(() => checkEarningsAlerts().catch(e => console.error("[EARNINGS]", e.message)), 6 * 60 * 60 * 1000);
   setInterval(() => { autoScanBreakouts().catch(e => console.error("[SCAN]", e.message)); }, CONFIG.scanIntervalMs);
 });
