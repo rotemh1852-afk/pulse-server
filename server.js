@@ -1111,11 +1111,24 @@ function httpsGetWithCookies(targetUrl, headers = {}) {
 }
 async function getYahooSession(force = false) {
   if (!force && yahooSession && Date.now() - yahooSession.at < 30 * 60 * 1000) return yahooSession;
-  const fc = await httpsGetWithCookies("https://fc.yahoo.com");
-  const cookie = fc.cookies;
-  const cr = await httpsGetWithCookies("https://query2.finance.yahoo.com/v1/test/getcrumb", { Cookie: cookie });
-  const crumb = (cr.body || "").trim();
-  if (!crumb || crumb.length > 40) throw new Error("Yahoo crumb failed");
+  // Try several cookie sources; datacenter IPs sometimes need the full visit
+  let cookie = "";
+  for (const u of ["https://fc.yahoo.com", "https://finance.yahoo.com/quote/SPY", "https://query2.finance.yahoo.com/ws/fundamental/v1/financials/SPY"]) {
+    try {
+      const r = await httpsGetWithCookies(u, { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" });
+      if (r.cookies) { cookie = cookie ? cookie + "; " + r.cookies : r.cookies; }
+      if (cookie.includes("A3=") || cookie.includes("A1=")) break;
+    } catch { /* try next */ }
+  }
+  let crumb = "";
+  for (const host of ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]) {
+    try {
+      const cr = await httpsGetWithCookies(`https://${host}/v1/test/getcrumb`, { Cookie: cookie });
+      const c = (cr.body || "").trim();
+      if (c && c.length <= 40 && !c.includes("{")) { crumb = c; break; }
+    } catch { /* try next */ }
+  }
+  if (!crumb) throw new Error("Yahoo crumb failed (cookie " + (cookie ? "ok" : "empty") + ")");
   yahooSession = { cookie, crumb, at: Date.now() };
   return yahooSession;
 }
@@ -1128,9 +1141,14 @@ async function fetchOptionsWalls(symbol) {
     for (let attempt = 0; attempt < 2 && !data; attempt++) {
       try {
         const s = await getYahooSession(attempt > 0);
-        const res = await httpsGetWithCookies(
+        let res = await httpsGetWithCookies(
           `https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}?crumb=${encodeURIComponent(s.crumb)}`,
           { Cookie: s.cookie });
+        if (res.status !== 200) {
+          res = await httpsGetWithCookies(
+            `https://query1.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}?crumb=${encodeURIComponent(s.crumb)}`,
+            { Cookie: s.cookie });
+        }
         if (res.status !== 200) throw new Error(`Yahoo options ${res.status}`);
         const result = JSON.parse(res.body)?.optionChain?.result?.[0];
         if (!result || !result.options?.length) throw new Error("No listed options for " + symbol);
