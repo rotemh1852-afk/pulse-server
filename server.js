@@ -20,7 +20,7 @@ const zlib  = require("zlib");
 const path  = require("path");
 
 const PORT = process.env.PORT || 3001;
-const BUILD = "2026-12-29-telegram-fix";
+const BUILD = "2026-12-29-options-walls";
 
 const CONFIG = {
   gmail:    { user: process.env.GMAIL_USER || "", pass: process.env.GMAIL_PASS || "" },
@@ -1083,6 +1083,107 @@ function readBody(req) {
   });
 }
 
+
+// ─── OPTIONS WALLS — קירות גמא / Max Pain מ-Yahoo Finance (חינם, עם crumb) ──
+let yahooSession = null; // { cookie, crumb, at }
+function httpsGetWithCookies(targetUrl, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = url.parse(targetUrl);
+    const req = https.request({
+      hostname: parsed.hostname, path: parsed.path, method: "GET",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        Accept: "application/json,*/*;q=0.8", ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => resolve({
+        status: res.statusCode,
+        body: Buffer.concat(chunks).toString(),
+        cookies: (res.headers["set-cookie"] || []).map(c => c.split(";")[0]).join("; "),
+      }));
+    });
+    req.on("error", reject);
+    req.setTimeout(20000, () => { req.destroy(); reject(new Error("Timeout")); });
+    req.end();
+  });
+}
+async function getYahooSession(force = false) {
+  if (!force && yahooSession && Date.now() - yahooSession.at < 30 * 60 * 1000) return yahooSession;
+  const fc = await httpsGetWithCookies("https://fc.yahoo.com");
+  const cookie = fc.cookies;
+  const cr = await httpsGetWithCookies("https://query2.finance.yahoo.com/v1/test/getcrumb", { Cookie: cookie });
+  const crumb = (cr.body || "").trim();
+  if (!crumb || crumb.length > 40) throw new Error("Yahoo crumb failed");
+  yahooSession = { cookie, crumb, at: Date.now() };
+  return yahooSession;
+}
+const optionsCache = new Map(); // symbol -> { at, data }
+async function fetchOptionsWalls(symbol) {
+  const cached = optionsCache.get(symbol);
+  if (cached && Date.now() - cached.at < 15 * 60 * 1000) return { ...cached.data, cached: true };
+  try {
+    let data = null, lastErr = null;
+    for (let attempt = 0; attempt < 2 && !data; attempt++) {
+      try {
+        const s = await getYahooSession(attempt > 0);
+        const res = await httpsGetWithCookies(
+          `https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}?crumb=${encodeURIComponent(s.crumb)}`,
+          { Cookie: s.cookie });
+        if (res.status !== 200) throw new Error(`Yahoo options ${res.status}`);
+        const result = JSON.parse(res.body)?.optionChain?.result?.[0];
+        if (!result || !result.options?.length) throw new Error("No listed options for " + symbol);
+        const chain = result.options[0];
+        const spot = result.quote?.regularMarketPrice ?? null;
+        const calls = (chain.calls || []).map(o => ({ strike: o.strike, oi: o.openInterest || 0, vol: o.volume || 0 }));
+        const puts = (chain.puts || []).map(o => ({ strike: o.strike, oi: o.openInterest || 0, vol: o.volume || 0 }));
+        if (!calls.length && !puts.length) throw new Error("Empty options chain for " + symbol);
+        const callWall = calls.filter(c => spot == null || c.strike >= spot).sort((a, b) => b.oi - a.oi)[0] || null;
+        const putWall = puts.filter(p => spot == null || p.strike <= spot).sort((a, b) => b.oi - a.oi)[0] || null;
+        // Max pain: strike minimizing total intrinsic value paid to option holders
+        const strikes = [...new Set([...calls, ...puts].map(o => o.strike))].sort((a, b) => a - b);
+        let maxPain = null, bestPain = Infinity;
+        for (const k of strikes) {
+          let pain = 0;
+          for (const c of calls) if (k > c.strike) pain += (k - c.strike) * c.oi;
+          for (const p of puts) if (k < p.strike) pain += (p.strike - k) * p.oi;
+          if (pain < bestPain) { bestPain = pain; maxPain = k; }
+        }
+        const totalCallOi = calls.reduce((s2, c) => s2 + c.oi, 0);
+        const totalPutOi = puts.reduce((s2, p) => s2 + p.oi, 0);
+        const byStrike = strikes.map(k => ({
+          strike: k,
+          callOi: calls.find(c => c.strike === k)?.oi || 0,
+          putOi: puts.find(p => p.strike === k)?.oi || 0,
+        }));
+        const topStrikes = [...byStrike].sort((a, b) => (b.callOi + b.putOi) - (a.callOi + a.putOi)).slice(0, 8)
+          .sort((a, b) => a.strike - b.strike);
+        const pct = (v) => (spot && v != null) ? +(((v - spot) / spot) * 100).toFixed(2) : null;
+        data = {
+          symbol, spot,
+          expiry: chain.expirationDate ? new Date(chain.expirationDate * 1000).toISOString().slice(0, 10) : null,
+          callWall: callWall ? { strike: callWall.strike, oi: callWall.oi, distPct: pct(callWall.strike) } : null,
+          putWall: putWall ? { strike: putWall.strike, oi: putWall.oi, distPct: pct(putWall.strike) } : null,
+          maxPain, maxPainDistPct: pct(maxPain),
+          putCallOiRatio: totalCallOi ? +(totalPutOi / totalCallOi).toFixed(2) : null,
+          totalCallOi, totalPutOi,
+          thinLiquidity: (totalCallOi + totalPutOi) < 5000,
+          topStrikes,
+          asOf: new Date().toISOString(),
+          source: "Yahoo Finance options (delayed)",
+        };
+      } catch (e) { lastErr = e; }
+    }
+    if (!data) throw lastErr || new Error("Options fetch failed");
+    optionsCache.set(symbol, { at: Date.now(), data });
+    return data;
+  } catch (e) {
+    if (cached) return { ...cached.data, cached: true, stale: true, error: diagError(e) };
+    return { symbol, error: diagError(e) };
+  }
+}
+
 http.createServer(async (req, res) => {
   cors(req, res);
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
@@ -1333,6 +1434,17 @@ http.createServer(async (req, res) => {
       }]));
       res.writeHead(200); res.end(JSON.stringify({ ok: true, sent_to: to }));
     } catch (e) { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); }
+    return;
+  }
+
+
+  // GET /options/walls?symbols=SPY,QQQ,MRVL — קירות גמא ו-Max Pain
+  if (p.pathname === "/options/walls" && req.method === "GET") {
+    const symbols = (p.query.symbols || "SPY,QQQ").toUpperCase().split(",")
+      .map(s => s.trim()).filter(s => /^[A-Z.\-]{1,10}$/.test(s)).slice(0, 6);
+    const results = [];
+    for (const sym of symbols) results.push(await fetchOptionsWalls(sym));
+    res.writeHead(200); res.end(JSON.stringify({ results }));
     return;
   }
 
