@@ -1187,12 +1187,85 @@ async function fetchOptionsWallsNasdaq(symbol) {
   };
 }
 
+
+// CBOE delayed quotes — free, no key, includes open_interest per contract.
+// Works from datacenter IPs with browser-like headers (Yahoo blocks Render).
+async function fetchOptionsWallsCboe(symbol) {
+  const res = await httpsGetWithCookies(
+    `https://cdn-api.cboe.com/api/global/delayed_quotes/options/${encodeURIComponent(symbol)}.json`,
+    {
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+      Accept: "application/json",
+      Referer: `https://www.cboe.com/delayed_quotes/${symbol}/quote_table`,
+    });
+  if (res.status !== 200) throw new Error(`CBOE ${res.status} body=${(res.body||"").slice(0,80)}`);
+  const json = JSON.parse(res.body);
+  const contracts = json?.data?.options || [];
+  if (!contracts.length) throw new Error("CBOE empty chain for " + symbol);
+  const spot = json.data.current_price ?? null;
+  // OCC symbol: ROOT + YYMMDD + C/P + strike*1000 (8 digits)
+  const parsed = [];
+  for (const o of contracts) {
+    const m = String(o.option || "").match(/(\d{6})([CP])(\d{8})$/);
+    if (!m) continue;
+    parsed.push({
+      expiry: `20${m[1].slice(0,2)}-${m[1].slice(2,4)}-${m[1].slice(4,6)}`,
+      type: m[2], strike: parseInt(m[3], 10) / 1000,
+      oi: o.open_interest || 0, vol: o.volume || 0,
+    });
+  }
+  if (!parsed.length) throw new Error("CBOE unparseable chain for " + symbol);
+  const today = new Date().toISOString().slice(0, 10);
+  const expiries = [...new Set(parsed.map(o => o.expiry))].sort();
+  const expiry = expiries.find(e => e >= today) || expiries[0];
+  const chain = parsed.filter(o => o.expiry === expiry);
+  const agg = (type) => {
+    const map = new Map();
+    for (const o of chain.filter(x => x.type === type)) {
+      const cur = map.get(o.strike) || { strike: o.strike, oi: 0, vol: 0 };
+      cur.oi += o.oi; cur.vol += o.vol; map.set(o.strike, cur);
+    }
+    return [...map.values()];
+  };
+  const calls = agg("C"), puts = agg("P");
+  const callWall = calls.filter(c => spot == null || c.strike >= spot).sort((a, b) => b.oi - a.oi)[0] || null;
+  const putWall = puts.filter(x => spot == null || x.strike <= spot).sort((a, b) => b.oi - a.oi)[0] || null;
+  const strikes = [...new Set([...calls, ...puts].map(o => o.strike))].sort((a, b) => a - b);
+  let maxPain = null, bestPain = Infinity;
+  for (const k of strikes) {
+    let pain = 0;
+    for (const c of calls) if (k > c.strike) pain += (k - c.strike) * c.oi;
+    for (const x of puts) if (k < x.strike) pain += (x.strike - k) * x.oi;
+    if (pain < bestPain) { bestPain = pain; maxPain = k; }
+  }
+  const totalCallOi = calls.reduce((s, c) => s + c.oi, 0);
+  const totalPutOi = puts.reduce((s, x) => s + x.oi, 0);
+  const byStrike = strikes.map(k => ({
+    strike: k,
+    callOi: calls.find(c => c.strike === k)?.oi || 0,
+    putOi: puts.find(x => x.strike === k)?.oi || 0,
+  }));
+  const pct = (v) => (spot && v != null) ? +(((v - spot) / spot) * 100).toFixed(2) : null;
+  return {
+    symbol, spot, expiry,
+    callWall: callWall ? { strike: callWall.strike, oi: callWall.oi, distPct: pct(callWall.strike) } : null,
+    putWall: putWall ? { strike: putWall.strike, oi: putWall.oi, distPct: pct(putWall.strike) } : null,
+    maxPain, maxPainDistPct: pct(maxPain),
+    putCallOiRatio: totalCallOi ? +(totalPutOi / totalCallOi).toFixed(2) : null,
+    totalCallOi, totalPutOi,
+    thinLiquidity: (totalCallOi + totalPutOi) < 5000,
+    topStrikes: [...byStrike].sort((a, b) => (b.callOi + b.putOi) - (a.callOi + a.putOi)).slice(0, 8).sort((a, b) => a.strike - b.strike),
+    asOf: new Date().toISOString(), source: "CBOE delayed quotes",
+  };
+}
+
 const optionsCache = new Map(); // symbol -> { at, data }
 async function fetchOptionsWalls(symbol) {
   const cached = optionsCache.get(symbol);
   if (cached && Date.now() - cached.at < 15 * 60 * 1000) return { ...cached.data, cached: true };
   try {
     let data = null, lastErr = null;
+    try { data = await fetchOptionsWallsCboe(symbol); } catch (e) { lastErr = e; }
     for (let attempt = 0; attempt < 2 && !data; attempt++) {
       try {
         const s = await getYahooSession(attempt > 0);
