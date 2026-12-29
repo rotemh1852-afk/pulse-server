@@ -16,9 +16,11 @@ const net   = require("net");
 const tls   = require("tls");
 const url   = require("url");
 const fs    = require("fs");
+const zlib  = require("zlib");
 const path  = require("path");
 
 const PORT = process.env.PORT || 3001;
+const BUILD = "2026-12-29-telegram-fix";
 
 const CONFIG = {
   gmail:    { user: process.env.GMAIL_USER || "", pass: process.env.GMAIL_PASS || "" },
@@ -46,6 +48,23 @@ const CONFIG = {
 };
 
 const sentEarningsAlerts = new Set(); // "TICKER|YYYY-MM-DD" שכבר נשלחה עליהם התראת דוח
+
+// ─── DIAGNOSTICS (גלויה ב-/alerts/config וב-/screener/status, בלי סודות) ─────
+const DIAG = {
+  build: BUILD,
+  startedAt: new Date().toISOString(),
+  lastPollAt: null, lastPollFinishedAt: null, lastPollPerTicker: {}, lastPollError: null,
+  lastScanError: null,
+  lastTelegramSuccessAt: null, lastTelegramErrorAt: null, lastTelegramError: null,
+  keepAlive: { configured: !!process.env.RENDER_EXTERNAL_URL, lastAt: null, lastStatus: null, lastError: null },
+};
+function diagError(e) {
+  let msg = String(e?.message || e || "unknown error");
+  for (const secret of [CONFIG.telegram.token, CONFIG.pulseToken, CONFIG.finnhubKey, CONFIG.gmail.pass]) {
+    if (secret) msg = msg.split(secret).join("***");
+  }
+  return msg.slice(0, 300);
+}
 
 // ─── STATE PERSISTENCE ────────────────────────────────────────────────────────
 // שומר יומן, הגדרות ומועמדות שנראו לקובץ JSON כדי ש-restart לא ימחק הכול.
@@ -108,39 +127,63 @@ function httpsPostJson(targetUrl, payload) {
   });
 }
 async function sendTelegram(text) {
-  if (!CONFIG.telegram.token || !CONFIG.telegram.chatId) throw new Error("Telegram not configured");
-  const res = await httpsPostJson(
-    `https://api.telegram.org/bot${CONFIG.telegram.token}/sendMessage`,
-    { chat_id: CONFIG.telegram.chatId, text, disable_web_page_preview: true });
-  if (res.status !== 200) throw new Error(`Telegram ${res.status}: ${res.body.slice(0, 200)}`);
+  try {
+    if (!CONFIG.telegram.token || !CONFIG.telegram.chatId) throw new Error("Telegram not configured");
+    const res = await httpsPostJson(
+      `https://api.telegram.org/bot${CONFIG.telegram.token}/sendMessage`,
+      { chat_id: CONFIG.telegram.chatId, text, disable_web_page_preview: true });
+    if (res.status !== 200) throw new Error(`Telegram ${res.status}: ${res.body.slice(0, 200)}`);
+    DIAG.lastTelegramSuccessAt = new Date().toISOString();
+    DIAG.lastTelegramError = null;
+  } catch (e) {
+    DIAG.lastTelegramErrorAt = new Date().toISOString();
+    DIAG.lastTelegramError = diagError(e);
+    throw e;
+  }
 }
 
 // ─── HTTPS HELPER ─────────────────────────────────────────────────────────────
-function httpsGet(targetUrl, headers = {}) {
+function httpsGet(targetUrl, headers = {}, depth = 0) {
   return new Promise((resolve, reject) => {
     const parsed = url.parse(targetUrl);
-    const req = https.request({
+    const lib = parsed.protocol === "http:" ? http : https;
+    const req = lib.request({
       hostname: parsed.hostname,
+      port: parsed.port || undefined,
       path: parsed.path,
       method: "GET",
       headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
         "Cache-Control": "no-cache",
         ...headers,
       },
     }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && depth < 5) {
+        res.resume();
+        resolve(httpsGet(url.resolve(targetUrl, res.headers.location), headers, depth + 1));
+        return;
+      }
       const chunks = [];
       res.on("data", c => chunks.push(c));
-      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+      res.on("end", () => {
+        let buf = Buffer.concat(chunks);
+        try {
+          const enc = (res.headers["content-encoding"] || "").toLowerCase();
+          if (enc.includes("gzip")) buf = zlib.gunzipSync(buf);
+          else if (enc.includes("deflate")) buf = zlib.inflateSync(buf);
+          else if (enc.includes("br")) buf = zlib.brotliDecompressSync(buf);
+        } catch { /* משאירים כמו שהוא; הפרסר ייכשל עם שגיאה גלויה */ }
+        resolve({ status: res.statusCode, body: buf.toString() });
+      });
     });
     req.on("error", reject);
-    req.setTimeout(12000, () => { req.destroy(); reject(new Error("Timeout")); });
+    req.setTimeout(15000, () => { req.destroy(); reject(new Error("Timeout")); });
     req.end();
   });
 }
-
 
 // ─── EARNINGS ALERTS — התראת טלגרם יום לפני דוח של מניה ברשימת המעקב ─────────
 // מקורות (לפי סדר): Finnhub אם יש FINNHUB_API_KEY, אחרת Nasdaq calendar API,
@@ -420,130 +463,220 @@ function journalStats() {
 }
 
 // ─── SCRAPERS ─────────────────────────────────────────────────────────────────
-async function scrapeFinviz(ticker) {
-  const res = await httpsGet(`https://finviz.com/quote.ashx?t=${ticker}&p=d`, { Referer: "https://finviz.com/" });
-  if (res.status !== 200) throw new Error(`Finviz ${res.status}`);
-  const news = [];
-  const tableMatch = res.body.match(/id="news-table"[\s\S]*?<\/table>/);
-  if (!tableMatch) return news;
-  const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/g;
-  let m, currentDate = "";
-  while ((m = rowRegex.exec(tableMatch[0])) !== null) {
+// פרסרי Finviz מותאמים ל-markup החדש (כמו ב-brief-market-news/src/lib/finviz.server.ts):
+// סקרינר = div-ים עם data-column-id, חדשות = news-table עם Today/Yesterday/תאריך.
+function decodeEntities(str) {
+  return String(str || "")
+    .replace(/&amp;/g, "&").replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)));
+}
+function stripTags(str) {
+  return decodeEntities(String(str || "").replace(/<[^>]*>?/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim());
+}
+function parseScreenerNumber(str) {
+  if (!str) return null;
+  const t = String(str).trim().replace(/[%,]/g, "");
+  if (t === "-" || t === "") return null;
+  const mult = /B$/i.test(t) ? 1e9 : /M$/i.test(t) ? 1e6 : /K$/i.test(t) ? 1e3 : 1;
+  const num = parseFloat(t.replace(/[BMK]$/i, ""));
+  return isNaN(num) ? null : num * mult;
+}
+
+// שעת קיר בניו-יורק → epoch ms (מטפל EST/EDT)
+function easternToUtc(year, month, day, hh, mm) {
+  const guess = Date.UTC(year, month, day, hh, mm);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  }).formatToParts(new Date(guess));
+  const o = {};
+  for (const part of parts) if (part.type !== "literal") o[part.type] = parseInt(part.value, 10);
+  const asUtc = Date.UTC(o.year, o.month - 1, o.day, o.hour % 24, o.minute);
+  return guess + (guess - asUtc);
+}
+
+function parseFinvizNews(html, limit = 15) {
+  const table = html.match(/id="news-table"[\s\S]*?<\/table>/);
+  if (!table) return [];
+  const MONTHS = { Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11 };
+  const nowParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const np = {};
+  for (const part of nowParts) if (part.type !== "literal") np[part.type] = parseInt(part.value, 10);
+  let cur = { year: np.year, month: np.month - 1, day: np.day };
+  let curDateText = "";
+  const out = [];
+  const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/g;
+  let m;
+  while ((m = rowRe.exec(table[0])) !== null && out.length < limit) {
     const row = m[1];
     const dateCell = row.match(/<td[^>]*align="right"[^>]*>([\s\S]*?)<\/td>/);
-    if (dateCell) {
-      const txt = dateCell[1].replace(/<[^>]+>/g, "").trim();
-      if (txt.includes("-")) currentDate = txt.split(" ")[0];
-      const timeMatch = txt.match(/\d+:\d+[AP]M/);
-      const time = timeMatch ? timeMatch[0] : txt;
-      const linkMatch = row.match(/href="([^"]+)"[^>]*>([^<]+)<\/a>/);
-      if (linkMatch) {
-        const srcMatch = row.match(/class="news-link-right"[^>]*>([\s\S]*?)<\/span>/);
-        news.push({
-          headline: linkMatch[2].trim(),
-          url: linkMatch[1],
-          time: currentDate ? `${currentDate} ${time}` : time,
-          source: srcMatch ? srcMatch[1].replace(/<[^>]+>/g, "").trim() : "Finviz",
-          provider: "finviz",
-        });
-      }
+    if (!dateCell) continue;
+    const dateText = stripTags(dateCell[1]);
+    const dm = dateText.match(/([A-Z][a-z]{2})-(\d{2})-(\d{2})/);
+    if (dm) {
+      cur = { year: 2000 + parseInt(dm[3], 10), month: MONTHS[dm[1]] ?? 0, day: parseInt(dm[2], 10) };
+      curDateText = dm[0];
+    } else if (/^Today\b/i.test(dateText)) {
+      cur = { year: np.year, month: np.month - 1, day: np.day }; curDateText = "";
+    } else if (/^Yesterday\b/i.test(dateText)) {
+      const y = new Date(Date.UTC(np.year, np.month - 1, np.day) - 86400000);
+      cur = { year: y.getUTCFullYear(), month: y.getUTCMonth(), day: y.getUTCDate() }; curDateText = "";
     }
-    if (news.length >= 15) break;
+    const tm = dateText.match(/(\d{1,2}):(\d{2})(AM|PM)/);
+    const link = row.match(/href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
+    if (!link) continue;
+    const headline = stripTags(link[2]);
+    if (!headline) continue;
+    let hh = tm ? parseInt(tm[1], 10) % 12 : 12;
+    if (tm && tm[3] === "PM") hh += 12;
+    const srcMatch = row.match(/class="news-link-right"[^>]*>([\s\S]*?)<\/(?:span|div)>/);
+    const ts = easternToUtc(cur.year, cur.month, cur.day, hh, tm ? parseInt(tm[2], 10) : 0);
+    out.push({
+      headline,
+      url: decodeEntities(link[1]),
+      time: curDateText ? `${curDateText} ${tm ? tm[0] : ""}`.trim() : (tm ? tm[0] : dateText),
+      source: srcMatch ? stripTags(srcMatch[1]).replace(/^\(|\)$/g, "") : "Finviz",
+      provider: "finviz",
+      ts,
+    });
   }
+  return out;
+}
+
+async function scrapeFinviz(ticker) {
+  const res = await httpsGet(`https://finviz.com/quote.ashx?t=${encodeURIComponent(ticker)}&p=d`, { Referer: "https://finviz.com/" });
+  if (res.status !== 200) throw new Error(`Finviz ${res.status}`);
+  const news = parseFinvizNews(res.body, 15);
+  if (!news.length) throw new Error(`Finviz 200 but 0 headlines parsed (html ${res.body.length} bytes, news-table: ${res.body.includes('id="news-table"')})`);
   return news;
 }
 
+// Yahoo: ה-HTML של עמוד החדשות כבר לא נפרס; משתמשים ב-Search API (JSON),
+// ובגיבוי ב-RSS הרשמי של Yahoo Finance.
 async function scrapeYahoo(ticker) {
-  const res = await httpsGet(`https://finance.yahoo.com/quote/${ticker}/news/`, { Referer: "https://finance.yahoo.com/" });
-  if (res.status !== 200) throw new Error(`Yahoo ${res.status}`);
-  const news = [];
-  const seen = new Set();
-  const re = /<h3[^>]*>\s*<a\s+href="([^"]*)"[^>]*>([^<]+)<\/a>/g;
-  let m;
-  while ((m = re.exec(res.body)) !== null) {
-    const headline = m[2].trim();
-    if (!headline || seen.has(headline)) continue;
-    seen.add(headline);
-    const href = m[1];
-    if (href.startsWith("/") || href.startsWith("https://finance.yahoo.com")) {
-      news.push({
-        headline,
-        url: href.startsWith("/") ? `https://finance.yahoo.com${href}` : href,
-        time: "Yahoo Finance",
-        source: "Yahoo Finance",
-        provider: "yahoo",
-      });
-    }
-    if (news.length >= 15) break;
+  const apiUrl = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(ticker)}&newsCount=15&quotesCount=0`;
+  const res = await httpsGet(apiUrl, { Accept: "application/json", Referer: "https://finance.yahoo.com/" });
+  if (res.status === 200) {
+    let json;
+    try { json = JSON.parse(res.body); } catch { json = null; }
+    const items = (json?.news || []).map(n => ({
+      headline: decodeEntities(n.title || ""),
+      url: n.link || "",
+      time: n.providerPublishTime ? new Date(n.providerPublishTime * 1000).toISOString() : "Yahoo Finance",
+      source: n.publisher || "Yahoo Finance",
+      provider: "yahoo",
+      ts: n.providerPublishTime ? n.providerPublishTime * 1000 : null,
+    })).filter(n => n.headline);
+    if (items.length) return items;
   }
-  return news;
+  const rss = await httpsGet(
+    `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(ticker)}&region=US&lang=en-US`,
+    { Accept: "application/rss+xml,text/xml,*/*", Referer: "https://finance.yahoo.com/" });
+  if (rss.status !== 200) throw new Error(`Yahoo search ${res.status}, RSS ${rss.status}`);
+  const items = [];
+  const itemRe = /<item>([\s\S]*?)<\/item>/g;
+  let m;
+  while ((m = itemRe.exec(rss.body)) !== null && items.length < 15) {
+    const title = stripTags((m[1].match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/) || [])[1] || "");
+    const link = stripTags((m[1].match(/<link>([\s\S]*?)<\/link>/) || [])[1] || "");
+    const pub = stripTags((m[1].match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || "");
+    if (!title) continue;
+    const ts = pub ? Date.parse(pub) : NaN;
+    items.push({ headline: title, url: link, time: pub || "Yahoo Finance", source: "Yahoo Finance", provider: "yahoo", ts: isNaN(ts) ? null : ts });
+  }
+  if (!items.length) throw new Error(`Yahoo search ${res.status} and RSS parsed 0 items`);
+  return items;
 }
 
 // ─── FINVIZ SCREENER ──────────────────────────────────────────────────────────
-// משתמש ב-v=111 (טבלת Overview קומפקטית) — לא דורש API key
-// פילטרים נפוצים: f=sh_float_u50 (float מתחת ל-50M), sigs: ta_unusualvolume, ta_topgainers
-function parseScreenerNumber(str) {
-  if (!str) return null;
-  const s = str.trim().replace(/[%,]/g, "");
-  if (s === "-" || s === "") return null;
-  const mult = /B$/i.test(s) ? 1e9 : /M$/i.test(s) ? 1e6 : /K$/i.test(s) ? 1e3 : 1;
-  const num = parseFloat(s.replace(/[BMK]$/i, ""));
-  return isNaN(num) ? null : num * mult;
+// v=111 (Overview): No. Ticker Company Sector Industry Country MarketCap P/E Price Change Volume
+function parseFinvizScreener(html) {
+  const out = [];
+  const seen = new Set();
+  const push = (r) => {
+    if (!/^[A-Z.\-]{1,6}$/.test(r.ticker || "") || seen.has(r.ticker)) return;
+    seen.add(r.ticker);
+    out.push({
+      ticker: r.ticker,
+      company: r.company || r.ticker,
+      sector: r.sector || "", industry: r.industry || "", country: r.country || "",
+      price: parseScreenerNumber(r.price),
+      change: r.change ? parseFloat(String(r.change).replace("%", "")) : null,
+      volume: parseScreenerNumber(r.volume),
+    });
+  };
+  if (html.includes("data-column-id=")) {
+    const cellRe = /data-column-id="(\w+)"[^>]*>([\s\S]*?)(?=data-column-id="|$)/g;
+    let cm, cur = {};
+    const flush = () => {
+      if (cur.ticker) push({ ticker: cur.ticker, company: cur.company, sector: cur.sector, industry: cur.industry, country: cur.country, price: cur.price, change: cur.change, volume: cur.volume });
+      cur = {};
+    };
+    while ((cm = cellRe.exec(html)) !== null) {
+      const [, col, raw] = cm;
+      if (col === "row" && Object.keys(cur).length > 0) flush();
+      if (col === "ticker") {
+        const tm = raw.match(/\/quote\?t=([A-Z.\-]+)/) || raw.match(/quote\.ashx\?t=([A-Z.\-]+)/);
+        cur.ticker = tm ? tm[1] : stripTags(raw);
+      } else {
+        cur[col] = stripTags(raw);
+      }
+    }
+    flush();
+    return out;
+  }
+  // Legacy styled-row table
+  const rowRe = /<tr[^>]*class="[^"]*styled-row[^"]*"[^>]*>([\s\S]*?)<\/tr>/g;
+  let m;
+  while ((m = rowRe.exec(html)) !== null) {
+    const cells = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1]));
+    if (cells.length < 10) continue;
+    push({ ticker: cells[1], company: cells[2], sector: cells[3], industry: cells[4], country: cells[5], price: cells[8], change: cells[9], volume: cells[10] });
+  }
+  return out;
 }
 
 async function scrapeFinvizScreener(signal, filters = "", maxRows = 60) {
   const rows = [];
+  const seen = new Set();
   let offset = 1; // finviz pagination: r=1, r=21, r=41...
-
   while (rows.length < maxRows) {
-    const qs = [
-      "v=111",
-      signal ? `s=${signal}` : "",
-      filters ? `f=${filters}` : "",
-      `r=${offset}`,
-    ].filter(Boolean).join("&");
-
+    const qs = ["v=111", signal ? `s=${signal}` : "", filters ? `f=${filters}` : "", `r=${offset}`].filter(Boolean).join("&");
     const res = await httpsGet(`https://finviz.com/screener.ashx?${qs}`, { Referer: "https://finviz.com/" });
     if (res.status !== 200) throw new Error(`Finviz screener ${res.status}`);
-
-    const html = res.body;
-    // Compact table (v=111) rows: ticker links inside table cells in document order.
-    // Each result row contains: Ticker, Company, Sector, Industry, Country, Market Cap, P/E, Price, Change, Volume
-    const rowRegex = /<tr[^>]*class="[^"]*table-light-row[^"]*"[^>]*>([\s\S]*?)<\/tr>|<tr[^>]*valign="top"[^>]*>([\s\S]*?)<\/tr>/g;
-    let rm;
-    let foundInPage = 0;
-
-    // Fallback approach: find all rows that contain a quote.ashx?t= link (ticker link)
-    const genericRowRegex = /<tr[^>]*>((?:(?!<\/tr>)[\s\S])*?quote\.ashx\?t=[\s\S]*?)<\/tr>/g;
-    while ((rm = genericRowRegex.exec(html)) !== null) {
-      const row = rm[1];
-      const cells = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(c => c[1].replace(/<[^>]+>/g, "").trim());
-      if (cells.length < 9) continue;
-
-      // v=111 compact column order: No., Ticker, Company, Sector, Industry, Country, Market Cap, P/E, Price, Change, Volume
-      // Different finviz table variants shift columns slightly, so locate Ticker via the link itself
-      const tickerMatch = row.match(/quote\.ashx\?t=([A-Z.\-]+)/);
-      if (!tickerMatch) continue;
-      const ticker = tickerMatch[1];
-
-      // Find numeric-looking cells from the end: last cell = Volume, second-last = Change%, third-last = Price
-      const volume = parseScreenerNumber(cells[cells.length - 1]);
-      const changeStr = cells[cells.length - 2];
-      const change = changeStr ? parseFloat(changeStr.replace("%", "")) : null;
-      const price = parseScreenerNumber(cells[cells.length - 3]);
-      const company = cells[2] || cells[1] || "";
-
-      if (rows.find(r => r.ticker === ticker)) continue; // dedupe across pages
-      rows.push({ ticker, company, price, change, volume });
-      foundInPage++;
+    const page = parseFinvizScreener(res.body);
+    let added = 0;
+    for (const r of page) {
+      if (seen.has(r.ticker)) continue;
+      seen.add(r.ticker); rows.push(r); added++;
       if (rows.length >= maxRows) break;
     }
-
-    if (foundInPage === 0) break; // no more pages
+    if (added === 0 || page.length < 20) break;
     offset += 20;
-    if (offset > 200) break; // hard safety cap (10 pages)
+    if (offset > 200) break;
   }
+  if (!rows.length) throw new Error("Finviz screener parsed 0 rows");
+  return rows;
+}
 
+// גיבוי Yahoo predefined screener אם Finviz חסום/ריק מהשרת
+async function scrapeYahooScreener(scrId, maxRows = 60) {
+  const res = await httpsGet(
+    `https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?count=${maxRows}&scrIds=${scrId}`,
+    { Accept: "application/json", Referer: "https://finance.yahoo.com/" });
+  if (res.status !== 200) throw new Error(`Yahoo screener ${res.status}`);
+  const quotes = JSON.parse(res.body)?.finance?.result?.[0]?.quotes || [];
+  const rows = quotes.map(q => ({
+    ticker: q.symbol,
+    company: q.shortName || q.longName || q.symbol,
+    price: q.regularMarketPrice ?? null,
+    change: q.regularMarketChangePercent ?? null,
+    volume: q.regularMarketVolume ?? null,
+  })).filter(r => /^[A-Z.\-]{1,6}$/.test(r.ticker || ""));
+  if (!rows.length) throw new Error(`Yahoo screener ${scrId} parsed 0 rows`);
   return rows;
 }
 
@@ -666,40 +799,82 @@ function emailWrap(ticker, label, content) {
 const sentNewsAlerts = new Map();
 const maStackState   = new Map(); // ticker -> last fired direction
 
-function getNewStrongNews(ticker, items) {
+// רק מציץ — לא מסמן. הסימון קורה ב-markNewsSent אחרי שליחה שהצליחה,
+// כדי שכשל טלגרם/מייל לא יבלע את הכותרת לנצח.
+function peekNewStrongNews(ticker, items) {
+  const seen = sentNewsAlerts.get(ticker) || new Set();
+  const inBatch = new Set();
+  const freshCutoff = Date.now() - 6 * 60 * 60 * 1000;
+  return items.filter(n => {
+    const key = n.headline.toLowerCase().replace(/\s+/g, " ").trim();
+    const cls = classify(n.headline);
+    // כותרת ישנה מ-6 שעות לא מתריעה (מונע הצפה אחרי restart/deploy עם state ריק)
+    if (n.ts && n.ts < freshCutoff) return false;
+    if ((cls !== "bullish" && cls !== "bearish") || seen.has(n.headline) || inBatch.has(key)) return false;
+    inBatch.add(key);
+    return true;
+  });
+}
+function markNewsSent(ticker, items) {
   if (!sentNewsAlerts.has(ticker)) sentNewsAlerts.set(ticker, new Set());
   const seen = sentNewsAlerts.get(ticker);
-  const strong = items.filter(n => {
-    const s = classify(n.headline);
-    return (s === "bullish" || s === "bearish") && !seen.has(n.headline);
-  });
-  strong.forEach(n => seen.add(n.headline));
+  items.forEach(n => seen.add(n.headline));
   if (seen.size > 200) sentNewsAlerts.set(ticker, new Set([...seen].slice(-200)));
-  return strong;
 }
 
 // ─── POLLING ──────────────────────────────────────────────────────────────────
+let pollInProgress = false;
 async function pollAndAlert() {
   const hasTelegram = !!(CONFIG.telegram.token && CONFIG.telegram.chatId);
   const hasEmail = !!(CONFIG.alertTo && CONFIG.gmail.user && CONFIG.gmail.pass);
   if (!hasTelegram && !hasEmail) return;
-
-  for (const ticker of CONFIG.watchlist) {
-    try {
-      // News alerts
-      const [fv, yf] = await Promise.allSettled([scrapeFinviz(ticker), scrapeYahoo(ticker)]);
-      const all = [...(fv.status === "fulfilled" ? fv.value : []), ...(yf.status === "fulfilled" ? yf.value : [])];
-      const newsAlerts = getNewStrongNews(ticker, all);
-      if (newsAlerts.length > 0) {
-        if (hasTelegram) {
-          const lines = newsAlerts.map(n => `${classify(n.headline) === "bullish" ? "🟢" : "🔴"} ${n.headline}${n.url ? "\n" + n.url : ""}`);
-          await sendTelegram(`🚨 PULSE — ${ticker} חדשות:\n` + lines.join("\n\n"));
-        } else if (hasEmail) {
-          const subj = `🚨 PULSE — ${ticker}: ${newsAlerts.length} חדשות חזקות`;
-          await sendGmail(CONFIG.alertTo, subj, buildNewsEmail(ticker, newsAlerts));
+  if (pollInProgress) return;
+  pollInProgress = true;
+  DIAG.lastPollAt = new Date().toISOString();
+  DIAG.lastPollError = null;
+  try {
+    for (const ticker of CONFIG.watchlist) {
+      const diag = { finviz: 0, yahoo: 0, total: 0, strongNew: 0, alertSent: false, errors: {} };
+      try {
+        const [fv, yf] = await Promise.allSettled([scrapeFinviz(ticker), scrapeYahoo(ticker)]);
+        if (fv.status === "fulfilled") diag.finviz = fv.value.length; else diag.errors.finviz = diagError(fv.reason);
+        if (yf.status === "fulfilled") diag.yahoo = yf.value.length; else diag.errors.yahoo = diagError(yf.reason);
+        const all = [...(fv.status === "fulfilled" ? fv.value : []), ...(yf.status === "fulfilled" ? yf.value : [])];
+        diag.total = all.length;
+        const newsAlerts = peekNewStrongNews(ticker, all);
+        diag.strongNew = newsAlerts.length;
+        if (newsAlerts.length > 0) {
+          let delivered = false;
+          if (hasTelegram) {
+            try {
+              const lines = newsAlerts.map(n => `${classify(n.headline) === "bullish" ? "🟢" : "🔴"} ${n.headline}${n.url ? "\n" + n.url : ""}`);
+              await sendTelegram(`🚨 PULSE — ${ticker} חדשות:\n` + lines.join("\n\n"));
+              delivered = true;
+            } catch (e) {
+              diag.errors.telegram = diagError(e);
+              console.error(`[ALERT] Telegram failed for ${ticker}:`, e.message);
+            }
+          }
+          if (!delivered && hasEmail) {
+            try {
+              await sendGmail(CONFIG.alertTo, `🚨 PULSE — ${ticker}: ${newsAlerts.length} חדשות חזקות`, buildNewsEmail(ticker, newsAlerts));
+              delivered = true;
+            } catch (e) { diag.errors.email = diagError(e); }
+          }
+          if (delivered) {
+            markNewsSent(ticker, newsAlerts);
+            diag.alertSent = true;
+            console.log(`[ALERT] News sent for ${ticker}`);
+          } else {
+            console.error(`[ALERT] News for ${ticker} NOT marked sent — will retry next poll`);
+          }
         }
-        console.log(`[ALERT] News sent for ${ticker}`);
+      } catch (e) {
+        diag.errors.poll = diagError(e);
+        DIAG.lastPollError = `${ticker}: ${diagError(e)}`;
+        console.error(`[POLL] ${ticker}:`, e.message);
       }
+      DIAG.lastPollPerTicker[ticker] = { at: new Date().toISOString(), ...diag };
 
       // MA Stack alerts
       const maConf = CONFIG.maConfigs[ticker];
@@ -711,9 +886,9 @@ async function pollAndAlert() {
           const prevDir = maStackState.get(ticker);
           const direction = bullish ? "bullish" : bearish ? "bearish" : null;
           if (direction && direction !== prevDir) {
-            maStackState.set(ticker, direction);
             const subj = `📊 PULSE MA Stack — ${ticker} ${direction === "bullish" ? "▲ Bullish" : "▼ Bearish"}`;
             await sendGmail(CONFIG.alertTo, subj, buildMAEmail(ticker, maConf.periods, values, direction));
+            maStackState.set(ticker, direction); // רק אחרי שליחה שהצליחה
             console.log(`[MA ALERT] ${ticker} ${direction} stack`);
           } else if (!direction && prevDir) {
             maStackState.set(ticker, null);
@@ -722,12 +897,13 @@ async function pollAndAlert() {
           console.error(`[MA] ${ticker}:`, e.message);
         }
       }
-    } catch (e) {
-      console.error(`[POLL] ${ticker}:`, e.message);
+      await new Promise(r => setTimeout(r, 800));
     }
-    await new Promise(r => setTimeout(r, 800));
+  } finally {
+    DIAG.lastPollFinishedAt = new Date().toISOString();
+    pollInProgress = false;
+    saveState();
   }
-  saveState();
 }
 
 // ─── BREAKOUT SCREENER (משותף ל-endpoint ולסריקה האוטומטית) ─────────────────
@@ -737,8 +913,21 @@ async function runBreakoutScreener({ float = "u50", minPrice = 1, closeNearHighP
     scrapeFinvizScreener("ta_unusualvolume", floatFilter, 60),
     scrapeFinvizScreener("ta_topgainers",    floatFilter, 60),
   ]);
-  const volumeList  = volumeRes.status  === "fulfilled" ? volumeRes.value  : [];
-  const gainersList = gainersRes.status === "fulfilled" ? gainersRes.value : [];
+  let volumeList  = volumeRes.status  === "fulfilled" ? volumeRes.value  : [];
+  let gainersList = gainersRes.status === "fulfilled" ? gainersRes.value : [];
+  const sources = { unusualVolume: volumeList.length ? "finviz" : null, topGainers: gainersList.length ? "finviz" : null };
+  const errors = {};
+  if (volumeRes.status === "rejected") errors.unusualVolume = diagError(volumeRes.reason);
+  if (gainersRes.status === "rejected") errors.topGainers = diagError(gainersRes.reason);
+  // גיבוי Yahoo אם Finviz חסום/ריק מהשרת (בלי פילטר float — לא קיים ב-Yahoo predefined)
+  if (!volumeList.length) {
+    try { volumeList = await scrapeYahooScreener("most_actives", 60); sources.unusualVolume = "yahoo:most_actives"; }
+    catch (e) { errors.unusualVolumeYahoo = diagError(e); }
+  }
+  if (!gainersList.length) {
+    try { gainersList = await scrapeYahooScreener("day_gainers", 60); sources.topGainers = "yahoo:day_gainers"; }
+    catch (e) { errors.topGainersYahoo = diagError(e); }
+  }
   const gainersSet = new Set(gainersList.map(r => r.ticker));
   let candidates = volumeList.filter(r => gainersSet.has(r.ticker));
   candidates = candidates.map(c => {
@@ -748,6 +937,7 @@ async function runBreakoutScreener({ float = "u50", minPrice = 1, closeNearHighP
 
   if (candidates.length === 0) {
     return { count: 0, candidates: [], scanned: { unusualVolume: volumeList.length, topGainers: gainersList.length, overlap: 0 },
+             sources, errors,
              note: "No overlap between Unusual Volume and Top Gainers right now" };
   }
   const enriched = await Promise.allSettled(candidates.map(async (c) => {
@@ -771,6 +961,7 @@ async function runBreakoutScreener({ float = "u50", minPrice = 1, closeNearHighP
     .sort((a, b) => (b.volRatio || 0) - (a.volRatio || 0));
   return { count: results.length,
            scanned: { unusualVolume: volumeList.length, topGainers: gainersList.length, overlap: candidates.length },
+           sources, errors,
            candidates: results };
 }
 
@@ -801,20 +992,36 @@ async function autoScanBreakouts(force = false) {
   if (!force && !isUsMarketHours()) return { skipped: "outside US market hours" };
   scanInProgress = true;
   try {
-    const { candidates } = await runBreakoutScreener({});
+    const result = await runBreakoutScreener({});
+    const candidates = result.candidates;
     const today = etNow().date;
     if (CONFIG.seenCandidates.date !== today) CONFIG.seenCandidates = { date: today, tickers: [] };
     const seen = new Set(CONFIG.seenCandidates.tickers);
     const fresh = candidates.filter(c => !seen.has(c.ticker));
-    fresh.forEach(c => { seen.add(c.ticker); addToJournal(c); });
-    CONFIG.seenCandidates.tickers = [...seen];
-    CONFIG.lastScan = { at: new Date().toISOString(), count: candidates.length, newTickers: fresh.map(c => c.ticker) };
-    saveState();
+    fresh.forEach(c => addToJournal(c));
+    CONFIG.lastScan = {
+      at: new Date().toISOString(), count: candidates.length,
+      scanned: result.scanned, sources: result.sources, errors: result.errors,
+      newTickers: fresh.map(c => c.ticker), alertDelivered: null,
+    };
+    DIAG.lastScanError = null;
     if (fresh.length) {
       console.log(`[SCAN] ${fresh.length} new breakout candidates: ${fresh.map(c => c.ticker).join(", ")}`);
-      await alertBreakouts(fresh);
+      const delivered = await alertBreakouts(fresh);
+      CONFIG.lastScan.alertDelivered = delivered;
+      // מסמנים כ"נראה" רק אם ההתראה באמת נשלחה; כשל = ניסיון חוזר בסריקה הבאה
+      if (delivered) {
+        fresh.forEach(c => seen.add(c.ticker));
+        CONFIG.seenCandidates.tickers = [...seen];
+      }
     }
-    return { count: candidates.length, newTickers: fresh.map(c => c.ticker) };
+    saveState();
+    return { count: candidates.length, scanned: result.scanned, newTickers: fresh.map(c => c.ticker), alertDelivered: CONFIG.lastScan.alertDelivered };
+  } catch (e) {
+    DIAG.lastScanError = diagError(e);
+    CONFIG.lastScan = { at: new Date().toISOString(), count: 0, error: diagError(e) };
+    saveState();
+    throw e;
   } finally { scanInProgress = false; }
 }
 
@@ -827,7 +1034,7 @@ async function alertBreakouts(fresh) {
     try {
       await sendTelegram(`🚀 PULSE פריצות חדשות (${fresh.length}):\n` + lines.join("\n"));
       console.log("[SCAN] Telegram alert sent");
-      return;
+      return true;
     } catch (e) { console.error("[SCAN] Telegram failed, falling back to email:", e.message); }
   }
   if (CONFIG.alertTo && CONFIG.gmail.user && CONFIG.gmail.pass) {
@@ -835,10 +1042,12 @@ async function alertBreakouts(fresh) {
       await sendGmail(CONFIG.alertTo, `🚀 PULSE — ${fresh.length} מועמדות פריצה חדשות: ${fresh.map(c => c.ticker).join(", ")}`,
         buildBreakoutEmail(fresh));
       console.log("[SCAN] Email alert sent");
+      return true;
     } catch (e) { console.error("[SCAN] Email failed:", e.message); }
   } else {
     console.log("[SCAN] No alert channel configured (Telegram / Gmail) — candidates saved to journal only");
   }
+  return false;
 }
 
 // ─── HTTP SERVER ──────────────────────────────────────────────────────────────
@@ -887,13 +1096,16 @@ http.createServer(async (req, res) => {
       const [fv, yf] = await Promise.allSettled([scrapeFinviz(ticker), scrapeYahoo(ticker)]);
       const finviz = fv.status === "fulfilled" ? fv.value : [];
       const yahoo  = yf.status === "fulfilled" ? yf.value : [];
+      const errors = {};
+      if (fv.status === "rejected") errors.finviz = diagError(fv.reason);
+      if (yf.status === "rejected") errors.yahoo = diagError(yf.reason);
       const combined = [];
       for (let i = 0; i < Math.max(finviz.length, yahoo.length) && combined.length < 20; i++) {
         if (finviz[i]) combined.push({ ...finviz[i], sentiment: classify(finviz[i].headline) });
         if (yahoo[i])  combined.push({ ...yahoo[i],  sentiment: classify(yahoo[i].headline) });
       }
       res.writeHead(200);
-      res.end(JSON.stringify({ ticker, count: combined.length, sources: { finviz: finviz.length, yahoo: yahoo.length }, news: combined }));
+      res.end(JSON.stringify({ ticker, count: combined.length, sources: { finviz: finviz.length, yahoo: yahoo.length }, errors, news: combined }));
     } catch (e) { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); }
     return;
   }
@@ -980,6 +1192,7 @@ http.createServer(async (req, res) => {
   if (p.pathname === "/screener/status" && req.method === "GET") {
     res.writeHead(200);
     res.end(JSON.stringify({
+      build: BUILD,
       autoScan: true,
       scanIntervalMinutes: CONFIG.scanIntervalMs / 60000,
       marketOpenNow: isUsMarketHours(),
@@ -987,6 +1200,7 @@ http.createServer(async (req, res) => {
       seenToday: CONFIG.seenCandidates,
       telegramConfigured: !!(CONFIG.telegram.token && CONFIG.telegram.chatId),
       emailConfigured: !!(CONFIG.gmail.user && CONFIG.gmail.pass && CONFIG.alertTo),
+      diagnostics: DIAG,
     }));
     return;
   }
@@ -1084,6 +1298,7 @@ http.createServer(async (req, res) => {
       telegramConfigured: !!(CONFIG.telegram.token && CONFIG.telegram.chatId),
       tokenRequired: !!CONFIG.pulseToken,
       autoScan: { intervalMinutes: CONFIG.scanIntervalMs / 60000, marketOpenNow: isUsMarketHours(), lastScan: CONFIG.lastScan },
+      diagnostics: DIAG,
     }));
     return;
   }
@@ -1152,4 +1367,28 @@ http.createServer(async (req, res) => {
   setTimeout(() => checkEarningsAlerts().catch(e => console.error("[EARNINGS]", e.message)), 20000);
   setInterval(() => checkEarningsAlerts().catch(e => console.error("[EARNINGS]", e.message)), 6 * 60 * 60 * 1000);
   setInterval(() => { autoScanBreakouts().catch(e => console.error("[SCAN]", e.message)); }, CONFIG.scanIntervalMs);
+  // Keep-alive: Render חינמי נרדם אחרי ~15 דקות בלי תנועה נכנסת, ואז ה-setInterval
+  // של הפולינג/סריקה לא רץ. פינג עצמי לכתובת הציבורית כל 10 דקות בשעות מסחר
+  // ארה"ב (04:00–20:00 ET, ימי חול) משאיר את השרת ער כל עוד הוא כבר ער.
+  // שים לב: זה לא מעיר שרת שכבר נרדם בלילה — לזה צריך פינג חיצוני בבוקר המסחר.
+  const selfUrl = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+  if (selfUrl) {
+    const keepAlive = async () => {
+      if (!isUsMarketHours()) return;
+      try {
+        const res = await httpsGet(`${selfUrl}/screener/status`);
+        DIAG.keepAlive.lastAt = new Date().toISOString();
+        DIAG.keepAlive.lastStatus = res.status;
+        DIAG.keepAlive.lastError = null;
+      } catch (e) {
+        DIAG.keepAlive.lastAt = new Date().toISOString();
+        DIAG.keepAlive.lastError = diagError(e);
+        console.error("[KEEPALIVE]", e.message);
+      }
+    };
+    setInterval(keepAlive, 10 * 60 * 1000);
+    console.log(`⏰  Keep-alive self-ping every 10 min during US hours → ${selfUrl}/screener/status`);
+  } else {
+    console.log("⏰  Keep-alive OFF — RENDER_EXTERNAL_URL not set");
+  }
 });
