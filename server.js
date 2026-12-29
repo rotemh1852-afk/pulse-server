@@ -1132,6 +1132,61 @@ async function getYahooSession(force = false) {
   yahooSession = { cookie, crumb, at: Date.now() };
   return yahooSession;
 }
+async function fetchOptionsWallsNasdaq(symbol) {
+  let json = null, lastErr = null;
+  for (const asset of ["etf", "stocks"]) {
+    try {
+      const res = await httpsGetWithCookies(
+        `https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol)}/option-chain?assetclass=${asset}&limit=9999&fromdate=all&todate=undefined&excode=oprac&callput=callput&money=all&type=all`,
+        { Accept: "application/json", Referer: `https://www.nasdaq.com/market-activity/${asset}/${symbol.toLowerCase()}/option-chain` });
+      if (res.status !== 200) throw new Error(`Nasdaq ${res.status}`);
+      json = JSON.parse(res.body);
+      if (json?.data?.table?.rows?.length) break;
+      json = null;
+    } catch (e) { lastErr = e; }
+  }
+  const rows = json?.data?.table?.rows;
+  if (!rows?.length) throw lastErr || new Error("Nasdaq empty chain");
+  const spotMatch = String(json.data.lastTrade || "").match(/[\d,]+\.\d+/);
+  const spot = spotMatch ? parseFloat(spotMatch[0].replace(/,/g, "")) : null;
+  // nearest expiry group
+  const expiries = [...new Set(rows.map(r => r.expiryDate).filter(Boolean))];
+  const expiry = expiries[0] || null;
+  const chainRows = rows.filter(r => r.strike && (!expiry || r.expiryDate === expiry));
+  const num = (v) => { const n = parseFloat(String(v ?? "").replace(/,/g, "")); return Number.isFinite(n) ? n : 0; };
+  const calls = chainRows.map(r => ({ strike: num(r.strike), oi: num(r.c_Openinterest) })).filter(c => c.strike > 0);
+  const puts = chainRows.map(r => ({ strike: num(r.strike), oi: num(r.p_Openinterest) })).filter(p => p.strike > 0);
+  const callWall = calls.filter(c => spot == null || c.strike >= spot).sort((a, b) => b.oi - a.oi)[0] || null;
+  const putWall = puts.filter(p => spot == null || p.strike <= spot).sort((a, b) => b.oi - a.oi)[0] || null;
+  const strikes = [...new Set([...calls, ...puts].map(o => o.strike))].sort((a, b) => a - b);
+  let maxPain = null, bestPain = Infinity;
+  for (const k of strikes) {
+    let pain = 0;
+    for (const c of calls) if (k > c.strike) pain += (k - c.strike) * c.oi;
+    for (const p of puts) if (k < p.strike) pain += (p.strike - k) * p.oi;
+    if (pain < bestPain) { bestPain = pain; maxPain = k; }
+  }
+  const totalCallOi = calls.reduce((s, c) => s + c.oi, 0);
+  const totalPutOi = puts.reduce((s, p) => s + p.oi, 0);
+  const pct = (v) => (spot && v != null) ? +(((v - spot) / spot) * 100).toFixed(2) : null;
+  const byStrike = strikes.map(k => ({
+    strike: k,
+    callOi: calls.find(c => c.strike === k)?.oi || 0,
+    putOi: puts.find(p => p.strike === k)?.oi || 0,
+  }));
+  return {
+    symbol, spot, expiry,
+    callWall: callWall ? { strike: callWall.strike, oi: callWall.oi, distPct: pct(callWall.strike) } : null,
+    putWall: putWall ? { strike: putWall.strike, oi: putWall.oi, distPct: pct(putWall.strike) } : null,
+    maxPain, maxPainDistPct: pct(maxPain),
+    putCallOiRatio: totalCallOi ? +(totalPutOi / totalCallOi).toFixed(2) : null,
+    totalCallOi, totalPutOi,
+    thinLiquidity: (totalCallOi + totalPutOi) < 5000,
+    topStrikes: [...byStrike].sort((a, b) => (b.callOi + b.putOi) - (a.callOi + a.putOi)).slice(0, 8).sort((a, b) => a.strike - b.strike),
+    asOf: new Date().toISOString(), source: "Nasdaq options (delayed)",
+  };
+}
+
 const optionsCache = new Map(); // symbol -> { at, data }
 async function fetchOptionsWalls(symbol) {
   const cached = optionsCache.get(symbol);
@@ -1193,7 +1248,7 @@ async function fetchOptionsWalls(symbol) {
         };
       } catch (e) { lastErr = e; }
     }
-    if (!data) throw lastErr || new Error("Options fetch failed");
+    if (!data) { try { data = await fetchOptionsWallsNasdaq(symbol); } catch (e2) { throw new Error(diagError(lastErr) + " | " + diagError(e2)); } }
     optionsCache.set(symbol, { at: Date.now(), data });
     return data;
   } catch (e) {
