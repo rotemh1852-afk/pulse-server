@@ -1204,6 +1204,11 @@ async function fetchOptionsWalls(symbol) {
             `https://query1.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}?crumb=${encodeURIComponent(s.crumb)}`,
             { Cookie: s.cookie });
         }
+        if (res.status !== 200) {
+          res = await httpsGetWithCookies(
+            `https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}`,
+            { Cookie: s.cookie, Referer: "https://finance.yahoo.com/" });
+        }
         if (res.status !== 200) throw new Error(`Yahoo options ${res.status} cookie=[${s.cookie.split(";").map(c=>c.split("=")[0].trim()).join(",")}] crumbLen=${s.crumb.length} body=${(res.body||"").slice(0,120)}`);
         const result = JSON.parse(res.body)?.optionChain?.result?.[0];
         if (!result || !result.options?.length) throw new Error("No listed options for " + symbol);
